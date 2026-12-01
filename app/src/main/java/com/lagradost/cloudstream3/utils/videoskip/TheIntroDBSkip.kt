@@ -48,7 +48,8 @@ class TheIntroDBSkip : SkipAPI() {
                 SkipStamp(
                     type,
                     stamp.startMs ?: 0L,
-                    stamp.endMs ?: episodeDurationMs
+                    stamp.endMs ?: episodeDurationMs,
+                    reportedEnd = stamp.endMs != null,
                 )
             }
         }

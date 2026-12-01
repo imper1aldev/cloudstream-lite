@@ -29,6 +29,8 @@ data class SkipStamp(
     val endMs: Long,
     /** Custom visual label instead of using the type. Only use this for content not covered by SkipType */
     val label: String? = null,
+    val reportedEnd: Boolean = false,
+    val reportedDurationMs: Long? = null,
 )
 
 data class VideoSkipStamp(
@@ -62,7 +64,8 @@ abstract class SkipAPI {
 
     companion object {
         private val skipApis: List<SkipAPI> = listOf(AniSkip(), TheIntroDBSkip(), IntroDbSkip(), AnimeSkip())
-        private val cachedStamps = ConcurrentHashMap<Int, List<VideoSkipStamp>>()
+        private data class CachedStamps(val durationMs: Long, val hasNext: Boolean, val stamps: List<VideoSkipStamp>)
+        private val cachedStamps = ConcurrentHashMap<Pair<String, Int>, CachedStamps>()
 
         /** Get all video timestamps from an episode */
         suspend fun videoStamps(
@@ -71,9 +74,9 @@ abstract class SkipAPI {
             episodeDurationMs: Long,
             hasNextEpisode: Boolean,
         ): List<VideoSkipStamp> {
-            cachedStamps[episode.id]?.let { list ->
-                return list
-            }
+            val key = episode.apiName to episode.id
+            cachedStamps[key]?.takeIf { it.durationMs == episodeDurationMs && it.hasNext == hasNextEpisode }
+                ?.let { return it.stamps }
 
             for (api in skipApis) {
                 /** Unsupported type, so we do not waste a get call */
@@ -95,7 +98,7 @@ abstract class SkipAPI {
                     )
                 }.also { stamps ->
                     /** Put in cache, this is such small data, it should be fine to never clear it */
-                    cachedStamps[episode.id] = stamps
+                    cachedStamps[key] = CachedStamps(episodeDurationMs, hasNextEpisode, stamps)
                 }
             }
             return emptyList()

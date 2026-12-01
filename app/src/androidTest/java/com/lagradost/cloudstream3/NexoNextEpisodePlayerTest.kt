@@ -1,0 +1,177 @@
+package com.lagradost.cloudstream3
+
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.View
+import androidx.lifecycle.ViewModelProvider
+import androidx.media3.common.Player
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import com.lagradost.cloudstream3.tv.NexoTvTestEnvironment
+import com.lagradost.cloudstream3.ui.lite.LitePlayerProbeActivity
+import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
+import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
+import com.lagradost.cloudstream3.ui.result.buildResultEpisode
+import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.cloudstream3.utils.videoskip.SkipStamp
+import com.lagradost.cloudstream3.utils.videoskip.SkipType
+import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
+import com.lagradost.cloudstream4.AppSettings
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+
+class NexoNextEpisodePlayerTest {
+    private class Provider(private val media: LiteRealPlayerSwitchTest.MediaServer) : MainAPI() {
+        override var name = "NexoStream"
+        override var mainUrl = "https://next-episode-fixture.invalid"
+        val extracted = CopyOnWriteArrayList<String>()
+
+        override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit,
+            callback: (ExtractorLink) -> Unit): Boolean {
+            extracted.add(data)
+            callback(newExtractorLink(name, "[Fixture][LAT] Server", media.url(data), ExtractorLinkType.VIDEO) { quality = 1080 })
+            return true
+        }
+    }
+
+    private class Session(val scenario: ActivityScenario<LitePlayerProbeActivity>, val layout: Int) {
+        lateinit var fragment: GeneratorPlayer
+        lateinit var model: PlayerGeneratorViewModel
+
+        fun await(message: String, timeout: Long = 15_000, check: (LitePlayerProbeActivity, Player?) -> Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + timeout
+            do {
+                var ready = false
+                scenario.onActivity { ready = check(it, fragment.playerView?.player) }
+                if (ready) return
+                SystemClock.sleep(75)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            throw AssertionError(message)
+        }
+
+        fun seekWithCredits(ended: AtomicBoolean? = null) {
+            scenario.onActivity {
+                val player = checkNotNull(fragment.playerView?.player)
+                assertEquals(60_000, player.duration)
+                model.modifyState {
+                    set(listOf(VideoSkipStamp(SkipStamp(SkipType.Credits, 41_000, 60_000, reportedEnd = true), true, "fixture")))
+                }
+                if (ended != null) player.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_ENDED) ended.set(true)
+                    }
+                })
+                player.seekTo(39_300)
+            }
+        }
+    }
+
+    private fun fixture(autoplay: Boolean, test: (Session, Provider, Int) -> Unit) {
+        val layout = InstrumentationRegistry.getArguments().getString("nexo_tv_layout")?.toInt() ?: 0
+        LiteRealPlayerSwitchTest.MediaServer().use { media ->
+            val provider = Provider(media)
+            NexoTvTestEnvironment(provider, layout).use { env ->
+                val settings = AppSettings(env.context).player
+                val previousPause = settings.startPaused.get()
+                val previousAuto = settings.autoPlayEnabled.get()
+                val previousSkip = settings.skipOpEnabled.get()
+                settings.startPaused.set(false)
+                settings.autoPlayEnabled.set(autoplay)
+                settings.skipOpEnabled.set(false)
+                val parentId = -2700100
+                val videos = (1..3).map { number ->
+                    buildResultEpisode("Fixture", name = "Fixture episode $number", episode = number,
+                        season = 1, data = "ep$number", apiName = provider.name, id = parentId - number,
+                        index = number - 1, tvType = TvType.TvSeries, parentId = parentId)
+                }
+                val page = runBlocking { provider.newTvSeriesLoadResponse("Fixture", provider.mainUrl, TvType.TvSeries, emptyList()) }
+                val generator = RepoLinkGenerator(videos, page)
+                try {
+                    ActivityScenario.launch(LitePlayerProbeActivity::class.java).use { scenario ->
+                        val session = Session(scenario, layout)
+                        scenario.onActivity { activity ->
+                            session.fragment = GeneratorPlayer().apply { arguments = GeneratorPlayer.newInstance(generator, 0) }
+                            activity.supportFragmentManager.beginTransaction()
+                                .add(android.R.id.content, session.fragment, "next-episode-fixture").commitNow()
+                            session.model = ViewModelProvider(session.fragment)[PlayerGeneratorViewModel::class.java]
+                        }
+                        session.await("The first episode did not start") { _, player ->
+                            player?.isPlaying == true && player.duration == 60_000L
+                        }
+                        test(session, provider, parentId)
+                    }
+                } finally {
+                    settings.startPaused.set(previousPause)
+                    settings.autoPlayEnabled.set(previousAuto)
+                    settings.skipOpEnabled.set(previousSkip)
+                    videos.forEach { RepoLinkGenerator.cache.remove(it.apiName to it.id) }
+                }
+            }
+        }
+    }
+
+    @Test fun precachesBeforeCreditsAndCountdownReusesTheNextLinks() = fixture(true) { session, provider, parentId ->
+        val reachedNaturalEnd = AtomicBoolean()
+        session.seekWithCredits(reachedNaturalEnd)
+        session.await("The next episode was not extracted before credits", timeout = 3_000) { _, player ->
+            "ep2" in provider.extracted && (player?.currentPosition ?: Long.MAX_VALUE) < 41_000
+        }
+        session.await("The countdown did not become visible") { activity, _ ->
+            activity.findViewById<View>(R.id.next_episode_timer)?.isShown == true
+        }
+        session.await("The countdown did not open episode two", timeout = 13_000) { _, player ->
+            player?.isPlaying == true && player.currentMediaItem?.localConfiguration?.uri?.path == "/ep2"
+        }
+        assertFalse("Episode two opened only after the natural end", reachedNaturalEnd.get())
+        assertEquals(listOf("ep1", "ep2"), provider.extracted.toList())
+        assertEquals(parentId - 2, DataStoreHelper.getLastWatched(parentId)?.episodeId)
+    }
+
+    @Test fun creditsCardSupportsExplicitNextWithAutoplayOff() = fixture(false) { session, provider, _ ->
+        session.seekWithCredits()
+        if (session.layout == 1) {
+            session.await("Could not show playback controls just before the card") { _, player ->
+                if ((player?.currentPosition ?: 0L) < 44_500) false
+                else {
+                    if (session.fragment.isUIShowing()) session.fragment.onSingleTap()
+                    session.fragment.onSingleTap()
+                    session.fragment.isUIShowing()
+                }
+            }
+        }
+        session.await("The manual next-episode action is missing") { activity, _ ->
+            activity.findViewById<View>(R.id.next_episode_play)?.isShown == true
+        }
+        session.scenario.onActivity { activity ->
+            assertFalse(activity.findViewById<View>(R.id.next_episode_timer).isShown)
+            if (session.layout == 1) assertTrue(session.fragment.isUIShowing())
+            else assertTrue(activity.findViewById<View>(R.id.next_episode_play).performClick())
+        }
+        if (session.layout == 1) {
+            session.await("Focus did not enter the card when playback controls hid") { activity, _ ->
+                !session.fragment.isUIShowing() && activity.currentFocus?.id == R.id.next_episode_play
+            }
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        }
+        session.await("The next-episode action did not start playback") { _, player ->
+            player?.isPlaying == true && player.currentMediaItem?.localConfiguration?.uri?.path == "/ep2"
+        }
+        assertEquals(listOf("ep1", "ep2"), provider.extracted.toList())
+    }
+
+    @Test fun aMissingCreditMarkerFallsBackToAutomaticAdvanceAtTheEnd() = fixture(true) { session, _, _ ->
+        session.scenario.onActivity { checkNotNull(session.fragment.playerView?.player).seekTo(58_000) }
+        session.await("The normal end-of-episode advance stopped working") { _, player ->
+            player?.isPlaying == true && player.currentMediaItem?.localConfiguration?.uri?.path == "/ep2"
+        }
+    }
+}

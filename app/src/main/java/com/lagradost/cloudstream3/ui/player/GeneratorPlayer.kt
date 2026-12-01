@@ -96,6 +96,11 @@ import com.lagradost.cloudstream3.ui.lite.parseLiteLinkName
 import com.lagradost.cloudstream3.ui.lite.rankLiteLinks
 import com.lagradost.cloudstream3.ui.lite.LitePlaybackMetrics
 import com.lagradost.cloudstream3.ui.lite.LiteStartupDeadline
+import com.lagradost.cloudstream3.ui.lite.NexoCredits
+import com.lagradost.cloudstream3.ui.lite.NexoNextEpisodeCard
+import com.lagradost.cloudstream3.ui.lite.NexoNextEpisodeCountdown
+import com.lagradost.cloudstream3.ui.lite.findNexoCredits
+import com.lagradost.cloudstream3.ui.lite.nexoNextPreloadPosition
 import com.lagradost.cloudstream3.ui.lite.usesLitePlayback
 import com.lagradost.cloudstream3.ui.result.ACTION_CLICK_DEFAULT
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
@@ -207,6 +212,95 @@ class GeneratorPlayer : FullScreenPlayer() {
     private var liteStartupJob: Job? = null
     private val liteSlowStarts = mutableSetOf<String>()
     private var liteHandlingError = false
+    private var nextEpisodeCard: NexoNextEpisodeCard? = null
+    private var nextEpisodeJob: Job? = null
+    private var nextEpisodePlayer: Player? = null
+    private var countdownEpisodeId: Int? = null
+    private var nextEpisodeCountdown = NexoNextEpisodeCountdown()
+    private var advancingEpisode = false
+    private var resumeOnEpisodeId: Int? = null
+    private val nextEpisodeSeekListener = object : Player.Listener {
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                resetNextEpisodeTiming()
+            }
+        }
+    }
+
+    private fun resetNextEpisodeTiming() {
+        nextEpisodeCountdown.resetTiming()
+        nextEpisodeCard?.hide()
+    }
+
+    private fun observeNextEpisode(native: Player?) {
+        nextEpisodeJob?.cancel()
+        nextEpisodePlayer?.removeListener(nextEpisodeSeekListener)
+        nextEpisodePlayer = null
+        resetNextEpisodeTiming()
+        if (native == null || !isLitePlayback()) return
+        val root = binding?.root ?: return
+        val video = viewModel.state.generatorState ?: return
+        val current = video.meta as? ResultEpisode ?: return
+        val next = video.nextMeta as? ResultEpisode ?: return
+        if (current.id == next.id || current.tvType.isLiveStream()) return
+        val instance = viewModel.state.instance
+        if (countdownEpisodeId != current.id) {
+            countdownEpisodeId = current.id
+            nextEpisodeCountdown = NexoNextEpisodeCountdown()
+        }
+        nextEpisodePlayer = native
+        native.addListener(nextEpisodeSeekListener)
+        val prefs = PreferenceManager.getDefaultSharedPreferences(root.context)
+        val autoplayKey = root.context.getString(R.string.autoplay_next_key)
+        nextEpisodeJob = viewLifecycleOwner.lifecycleScope.launch {
+            var lastStamps: List<VideoSkipStamp>? = null
+            var lastDuration = 0L
+            var credits: NexoCredits? = null
+            while (isActive && nextEpisodePlayer === native && viewModel.state.instance == instance) {
+                val active = isResumed && root.hasWindowFocus() && !isLocked &&
+                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity?.isInPictureInPictureMode != true) &&
+                    playerBinding?.playerEpisodeOverlay?.isVisible != true && selectSourceDialog?.isShowing != true
+                if (active) {
+                    val duration = native.duration
+                    val position = native.currentPosition
+                    val stamps = viewModel.state.stamps
+                    if (stamps !== lastStamps || duration != lastDuration) {
+                        lastStamps = stamps
+                        lastDuration = duration
+                        credits = findNexoCredits(stamps.map { it.timestamp }, duration)
+                    }
+                    val start = nexoNextPreloadPosition(duration, credits)
+                    if (native.isPlaying && start != null && position >= start && viewModel.state.loading !is Resource.Loading) {
+                        viewModel.preLoadNextLinks()
+                    }
+                    // Early autoplay stays in debug until real credit timing is verified by content type.
+                    val automatic = com.lagradost.cloudstream3.BuildConfig.DEBUG && credits != null &&
+                        prefs.getBoolean(autoplayKey, true) && viewModel.hasFreshPlayableNextLinks(currentQualityProfile)
+                    val prompt = nextEpisodeCountdown.update(
+                        credits, position, android.os.SystemClock.elapsedRealtime(), native.isPlaying, automatic
+                    )
+                    if (prompt?.advance == true) {
+                        nextEpisode()
+                        return@launch
+                    }
+                    if (prompt != null) {
+                        val card = nextEpisodeCard ?: NexoNextEpisodeCard(
+                            root, isLayout(TV), playerBinding?.playerGoForward,
+                            playNext = ::nextEpisode,
+                            keepWatching = {
+                                nextEpisodeCountdown.dismiss()
+                                nextEpisodeCard?.hide()
+                            },
+                        ).also { nextEpisodeCard = it }
+                        card.show(next, video.response?.posterUrl, prompt.secondsRemaining, takeFocus = isLayout(TV) && !isShowing)
+                    } else nextEpisodeCard?.hide()
+                } else resetNextEpisodeTiming()
+                delay(250)
+            }
+        }
+    }
+
+    override fun playerActionHasFocus(): Boolean = nextEpisodeCard?.hasFocus == true
 
     private fun watchLiteStartup(link: VideoLink) {
         val id = linkIdentity(link)
@@ -378,6 +472,11 @@ class GeneratorPlayer : FullScreenPlayer() {
         super.playerStatusChanged()
         if (player.getIsPlaying()) {
             viewModel.forceClearCache = false
+            val episode = currentMeta as? ResultEpisode
+            if (episode != null && episode.id == resumeOnEpisodeId) {
+                resumeOnEpisodeId = null
+                DataStoreHelper.setLastWatched(episode.parentId, episode.id, episode.episode, episode.season)
+            }
         }
     }
 
@@ -579,6 +678,15 @@ class GeneratorPlayer : FullScreenPlayer() {
     override fun playerUpdated(player: Any?) {
         super.playerUpdated(player)
         liteMetrics.attach(if (isLitePlayback()) player else null)
+        if (player != null) {
+            advancingEpisode = false
+            if (isLitePlayback()) {
+                // The old player has finished saving its position. Read stamps for the new rendition.
+                viewModel.clearStamps()
+                hasRequestedStamps = false
+            }
+        }
+        observeNextEpisode(player as? Player)
 
         // Cancel the notification when released
         if (player == null) {
@@ -673,8 +781,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         //  setEpisodes(viewModel.getAllMeta() ?: emptyList())
         setPlayerDimen(null)
         setTitle()
-        if (!sameEpisode)
-            hasRequestedStamps = false
+        if (!sameEpisode) hasRequestedStamps = false
 
         loadExtractorJob(link.first)
         // load player
@@ -1898,7 +2005,10 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun nextEpisode() {
-        if (viewModel.hasNextEpisode() == true) {
+        if (viewModel.hasNextEpisode() == true && !advancingEpisode) {
+            advancingEpisode = isLitePlayback()
+            if (advancingEpisode) resumeOnEpisodeId = (nextMeta as? ResultEpisode)?.id
+            nextEpisodeCard?.hide()
             isNextEpisode = true
             releasePlayer()
             viewModel.loadLinksNext()
@@ -1947,8 +2057,16 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun onDestroyView() {
         liteStartupJob?.cancel()
+        observeNextEpisode(null)
+        nextEpisodeCard = null
         selectSourceDialog?.dismissSafe(activity)
         super.onDestroyView()
+    }
+
+    override fun onPause() {
+        resetNextEpisodeTiming()
+        if (isLitePlayback()) viewModel.cancelNextLinks()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -2028,10 +2146,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         }
 
-        // Progressive extraction owns currentJob until it completes; preloading cancels it.
-        if (percentage >= PRELOAD_NEXT_EPISODE_PERCENTAGE &&
-            !(isLitePlayback() && viewModel.state.loading is Resource.Loading)
-        ) {
+        if (!isLitePlayback() && percentage >= PRELOAD_NEXT_EPISODE_PERCENTAGE) {
             viewModel.preLoadNextLinks()
         }
     }
