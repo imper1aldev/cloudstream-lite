@@ -54,6 +54,7 @@ import androidx.core.view.marginRight
 import androidx.core.view.marginTop
 import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
+import androidx.core.view.doOnAttach
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -429,7 +430,8 @@ object UIHelper {
         padLeft: Boolean = true,
         padRight: Boolean = true,
         overlayCutout: Boolean = true,
-        fixIme: Boolean = false
+        fixIme: Boolean = false,
+        reserveTopInset: Boolean = false,
     ) {
         // edge-to-edge is very buggy on earlier versions so we just
         // handle the status bar here instead.
@@ -440,6 +442,10 @@ object UIHelper {
             }
             return
         }
+
+        fun stableTop(insets: WindowInsetsCompat): Int = insets.getInsetsIgnoringVisibility(
+            WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+        ).top
 
         ViewCompat.setOnApplyWindowInsetsListener(v) { view, windowInsets ->
             val leftCheck = if (view.isRtl()) padRight else padLeft
@@ -455,7 +461,11 @@ object UIHelper {
                 left = if (leftCheck) insets.left else view.paddingLeft,
                 right = if (rightCheck) insets.right else view.paddingRight,
                 bottom = if (padBottom) insets.bottom else view.paddingBottom,
-                top = if (padTop) insets.top else view.paddingTop
+                top = when {
+                    !padTop -> view.paddingTop
+                    reserveTopInset -> maxOf(insets.top, stableTop(windowInsets))
+                    else -> insets.top
+                }
             )
 
             heightResId?.let {
@@ -495,6 +505,10 @@ object UIHelper {
             }
 
             WindowInsetsCompat.CONSUMED
+        }
+        if (reserveTopInset && padTop) v.doOnAttach { view ->
+            ViewCompat.getRootWindowInsets(view)?.let { view.updatePadding(top = stableTop(it)) }
+            ViewCompat.requestApplyInsets(view)
         }
     }
 

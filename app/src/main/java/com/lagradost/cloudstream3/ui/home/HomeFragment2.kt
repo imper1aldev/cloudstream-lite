@@ -17,6 +17,7 @@ import com.lagradost.cloudstream4.compose.Screen
  * Rollback TV only: replace NexoTvHomeFragment with HomeFragment below.
  */
 class HomeFragment2 : BaseComposeFragment(), Screen by HomeScreen {
+    override val reserveTopInset = true
 
     private val isLiteDevice: Boolean
         get() = !isLayout(TV or EMULATOR)

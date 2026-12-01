@@ -37,9 +37,10 @@ import com.lagradost.cloudstream3.utils.BaseComposeFragment
 import kotlinx.coroutines.delay
 
 class SearchFragment2 : BaseComposeFragment() {
-    // A stable view ID lets Fragment restore Compose saveable state on back/recreation.
+    override val reserveTopInset = true
+    override val composeViewId = R.id.lite_search_compose // Restore Compose state on back/recreation.
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
-        if (!isLayout(TV or EMULATOR)) return super.onCreateView(inflater, container, savedInstanceState).apply { id = R.id.lite_search_compose }
+        if (!isLayout(TV or EMULATOR)) return super.onCreateView(inflater, container, savedInstanceState)
         val host = FrameLayout(inflater.context).apply { id = R.id.nexo_tv_search_host }
         if (childFragmentManager.findFragmentById(host.id) == null) {
             val child = com.lagradost.cloudstream3.ui.tv.NexoTvSearchFragment().apply { arguments = this@SearchFragment2.arguments?.let { Bundle(it) } }
