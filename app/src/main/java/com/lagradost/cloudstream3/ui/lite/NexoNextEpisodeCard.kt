@@ -24,6 +24,7 @@ internal class NexoNextEpisodeCard(
     private var previousRight = View.NO_ID
     private var tookFocus = false
     val hasFocus: Boolean get() = ui.root.hasFocus()
+    val isVisible: Boolean get() = ui.root.isVisible
 
     init {
         val density = parent.resources.displayMetrics.density
@@ -72,7 +73,7 @@ internal class NexoNextEpisodeCard(
         val restore = hasFocus
         ui.root.isVisible = false
         remoteEntry?.let { if (it.nextFocusRightId == ui.nextEpisodePlay.id) it.nextFocusRightId = previousRight }
-        if (restore) previousFocus?.takeIf { it.isShown }?.requestFocus()
+        if (restore) (previousFocus?.takeIf { it.isShown } ?: remoteEntry?.takeIf { it.isShown })?.requestFocus()
         previousFocus = null
         tookFocus = false
     }

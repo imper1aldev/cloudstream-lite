@@ -229,7 +229,25 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     private fun resetNextEpisodeTiming() {
         nextEpisodeCountdown.resetTiming()
-        nextEpisodeCard?.hide()
+        hideNextEpisodeCard()
+    }
+
+    private fun hideNextEpisodeCard() {
+        val card = nextEpisodeCard?.takeIf { it.isVisible } ?: return
+        updateNextEpisodeShortcut(cardVisible = false)
+        card.hide()
+    }
+
+    private fun updateNextEpisodeShortcut(cardVisible: Boolean = nextEpisodeCard?.isVisible == true) {
+        playerBinding?.apply {
+            val show = !cardVisible && viewModel.hasNextEpisode() == true
+            if (isLayout(PHONE)) {
+                playerSkipEpisode.isVisible = show && !playerSkipOp.isVisible
+            } else {
+                playerGoForward.isVisible = show
+                playerGoForwardRoot.isVisible = show
+            }
+        }
     }
 
     private fun observeNextEpisode(native: Player?) {
@@ -284,16 +302,26 @@ class GeneratorPlayer : FullScreenPlayer() {
                         return@launch
                     }
                     if (prompt != null) {
+                        val tv = isLayout(TV)
                         val card = nextEpisodeCard ?: NexoNextEpisodeCard(
-                            root, isLayout(TV), playerBinding?.playerGoForward,
+                            root, tv, playerBinding?.playerRestart?.takeIf { tv },
                             playNext = ::nextEpisode,
                             keepWatching = {
                                 nextEpisodeCountdown.dismiss()
-                                nextEpisodeCard?.hide()
+                                hideNextEpisodeCard()
                             },
                         ).also { nextEpisodeCard = it }
-                        card.show(next, video.response?.posterUrl, prompt.secondsRemaining, takeFocus = isLayout(TV) && !isShowing)
-                    } else nextEpisodeCard?.hide()
+                        val opening = !card.isVisible
+                        val replaceFocusedShortcut = opening && playerBinding?.let {
+                            it.playerGoForward.hasFocus() || (chapterOffersNextEpisode && it.skipChapterButton.hasFocus())
+                        } == true
+                        card.show(next, video.response?.posterUrl, prompt.secondsRemaining,
+                            takeFocus = tv && (!isShowing || replaceFocusedShortcut))
+                        if (opening) {
+                            updateNextEpisodeShortcut()
+                            if (chapterOffersNextEpisode) hideChapterShortcutImmediately()
+                        }
+                    } else hideNextEpisodeCard()
                 } else resetNextEpisodeTiming()
                 delay(250)
             }
@@ -2008,7 +2036,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (viewModel.hasNextEpisode() == true && !advancingEpisode) {
             advancingEpisode = isLitePlayback()
             if (advancingEpisode) resumeOnEpisodeId = (nextMeta as? ResultEpisode)?.id
-            nextEpisodeCard?.hide()
+            hideNextEpisodeCard()
             isNextEpisode = true
             releasePlayer()
             viewModel.loadLinksNext()
@@ -2133,18 +2161,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         playerBinding?.playerSkipOp?.isVisible = isOpVisible
 
-        when {
-            isLayout(PHONE) ->
-                playerBinding?.playerSkipEpisode?.isVisible =
-                    !isOpVisible && viewModel.hasNextEpisode() == true
-
-            else -> {
-                val hasNextEpisode = viewModel.hasNextEpisode() == true
-                playerBinding?.playerGoForward?.isVisible = hasNextEpisode
-                playerBinding?.playerGoForwardRoot?.isVisible = hasNextEpisode
-            }
-
-        }
+        updateNextEpisodeShortcut()
 
         if (!isLitePlayback() && percentage >= PRELOAD_NEXT_EPISODE_PERCENTAGE) {
             viewModel.preLoadNextLinks()
@@ -2419,6 +2436,18 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     var skipAnimator: ValueAnimator? = null
     var skipIndex = 0
+    private var chapterOffersNextEpisode = false
+
+    private fun hideChapterShortcutImmediately() {
+        val button = playerBinding?.skipChapterButton ?: return
+        if (!button.isVisible && !timestampShowState) return
+        skipIndex++
+        timestampShowState = false
+        skipAnimator?.removeAllListeners()
+        skipAnimator?.cancel()
+        skipAnimator = null
+        button.isVisible = false
+    }
 
     private fun displayTimeStamp(show: Boolean) {
         if (timestampShowState == show) return
@@ -2452,7 +2481,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 addListener(onEnd = {
                     if (!show) {
                         playerBinding?.skipChapterButton?.isVisible = false
-                        if (!isShowing) {
+                        if (!isShowing && nextEpisodeCard?.hasFocus != true) {
                             // Automatically return focus to play pause
                             playerBinding?.playerPausePlay?.requestFocus()
                         }
@@ -2476,6 +2505,11 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun onTimestamp(timestamp: VideoSkipStamp?) {
         if (timestamp != null) {
+            chapterOffersNextEpisode = timestamp.skipToNextEpisode
+            if (chapterOffersNextEpisode && nextEpisodeCard?.isVisible == true) {
+                hideChapterShortcutImmediately()
+                return
+            }
             playerBinding?.skipChapterButton?.setText(timestamp.uiText)
             displayTimeStamp(true)
             val currentIndex = skipIndex

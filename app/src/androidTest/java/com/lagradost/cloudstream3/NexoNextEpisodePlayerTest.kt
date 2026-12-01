@@ -168,6 +168,43 @@ class NexoNextEpisodePlayerTest {
         assertEquals(listOf("ep1", "ep2"), provider.extracted.toList())
     }
 
+    @Test fun visibleCardReplacesBothNextEpisodeShortcuts() = fixture(false) { session, _, _ ->
+        val shortcut = if (session.layout == 1) R.id.player_go_forward else R.id.player_skip_episode
+        val timedNext = VideoSkipStamp(SkipStamp(SkipType.Credits, 41_000, 60_000, reportedEnd = true), true, "fixture")
+        session.seekWithCredits()
+        session.await("Playback did not reach the credits") { _, player ->
+            (player?.currentPosition ?: 0) >= 44_200
+        }
+        session.scenario.onActivity { activity ->
+            if (session.fragment.isUIShowing()) session.fragment.onSingleTap()
+            session.fragment.onSingleTap()
+            val oldNext = activity.findViewById<View>(shortcut)
+            assertTrue("The manual shortcut must be available before the card", oldNext.isShown)
+            session.fragment.onTimestamp(timedNext)
+            assertTrue(activity.findViewById<View>(R.id.skip_chapter_button).isShown)
+            if (session.layout == 1) assertTrue(oldNext.requestFocus())
+        }
+        session.await("The card did not appear") { activity, _ -> activity.findViewById<View>(R.id.next_episode_play)?.isShown == true }
+        session.scenario.onActivity { activity ->
+            val oldNext = activity.findViewById<View>(shortcut)
+            val chapter = activity.findViewById<View>(R.id.skip_chapter_button)
+            assertTrue("Controls must still be visible to verify the replacement", session.fragment.isUIShowing())
+            assertFalse("The manual shortcut duplicated the card", oldNext.isShown)
+            assertFalse("The timed shortcut duplicated the card", chapter.isShown)
+            if (session.layout == 1) assertTrue(activity.findViewById<View>(R.id.next_episode_play).hasFocus())
+
+            session.fragment.onTimestamp(timedNext)
+            assertFalse("A new timestamp brought back the duplicate", chapter.isShown)
+            val recap = VideoSkipStamp(SkipStamp(SkipType.Recap, 43_000, 47_000), false, "fixture")
+            session.fragment.onTimestamp(recap)
+            assertTrue("The card hid an unrelated skip action", chapter.isShown)
+
+            activity.findViewById<View>(R.id.next_episode_dismiss).performClick()
+            assertFalse(activity.findViewById<View>(R.id.next_episode_play).isShown)
+            assertTrue("Dismissing the card did not restore the manual shortcut", oldNext.isShown)
+        }
+    }
+
     @Test fun aMissingCreditMarkerFallsBackToAutomaticAdvanceAtTheEnd() = fixture(true) { session, _, _ ->
         session.scenario.onActivity { checkNotNull(session.fragment.playerView?.player).seekTo(58_000) }
         session.await("The normal end-of-episode advance stopped working") { _, player ->
