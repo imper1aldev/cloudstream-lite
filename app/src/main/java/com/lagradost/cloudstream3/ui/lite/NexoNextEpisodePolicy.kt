@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.utils.videoskip.SkipType
 import kotlin.math.abs
 
 internal data class NexoCredits(val startMs: Long, val endMs: Long)
+private const val CREDIT_TOLERANCE_MS = 5_000L
 
 internal fun nexoNextPreloadPosition(durationMs: Long, credits: NexoCredits?): Long? {
     if (durationMs <= 0) return null
@@ -20,14 +21,33 @@ internal fun findNexoCredits(stamps: List<SkipStamp>, durationMs: Long): NexoCre
     val candidates = stamps.filter { stamp ->
         (stamp.type == SkipType.Credits || stamp.type == SkipType.Ending) &&
             stamp.reportedEnd && stamp.startMs in (durationMs * 65 / 100)..<durationMs &&
-            stamp.startMs < stamp.endMs && abs(stamp.endMs - durationMs) <= 5_000 &&
-            stamp.reportedDurationMs?.let { abs(it - durationMs) <= 5_000 } != false
+            stamp.startMs < stamp.endMs && abs(stamp.endMs - durationMs) <= CREDIT_TOLERANCE_MS &&
+            stamp.reportedDurationMs?.let { abs(it - durationMs) <= CREDIT_TOLERANCE_MS } != false
     }.map { NexoCredits(it.startMs, minOf(it.endMs, durationMs)) }.distinct()
     val credits = candidates.singleOrNull() ?: return null
     val hasOtherEnding = stamps.any { stamp ->
         stamp.endMs > credits.startMs && stamp.type in setOf(SkipType.Preview, SkipType.MixedEnding)
     }
     return credits.takeUnless { hasOtherEnding }
+}
+
+internal suspend fun corroborateNexoCredits(
+    stamps: List<SkipStamp>,
+    durationMs: Long,
+    getAlternateStamps: suspend () -> List<SkipStamp>?,
+): List<SkipStamp> {
+    val open = stamps.singleOrNull {
+        it.type == SkipType.Credits || it.type == SkipType.Ending || it.type == SkipType.MixedEnding
+    } ?: return stamps
+    if (open.type != SkipType.Credits || open.reportedEnd || open.startMs !in (durationMs * 65 / 100)..<durationMs ||
+        stamps.any { it.type == SkipType.Preview && it.endMs > open.startMs }) return stamps
+
+    val alternate = findNexoCredits(getAlternateStamps().orEmpty(), durationMs) ?: return stamps
+    if (abs(alternate.startMs - open.startMs) > CREDIT_TOLERANCE_MS) return stamps
+
+    val verified = open.copy(endMs = alternate.endMs, reportedEnd = true)
+    val updated = stamps.map { if (it === open) verified else it }
+    return if (findNexoCredits(updated, durationMs) != null) updated else stamps
 }
 
 internal data class NexoNextEpisodePrompt(val secondsRemaining: Int?, val advance: Boolean = false)

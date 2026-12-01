@@ -2096,7 +2096,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 )
             } ?: true
             if (fetchStamps)
-                viewModel.loadStamps(duration)
+                viewModel.loadStamps(duration, corroborateCredits = isLitePlayback())
         }
 
         val percentage = position * 100L / duration

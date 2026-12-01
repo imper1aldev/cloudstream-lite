@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.mvvm.safeAsync
+import com.lagradost.cloudstream3.ui.lite.corroborateNexoCredits
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.txt
 import java.util.concurrent.ConcurrentHashMap
@@ -63,9 +64,32 @@ abstract class SkipAPI {
     }
 
     companion object {
-        private val skipApis: List<SkipAPI> = listOf(AniSkip(), TheIntroDBSkip(), IntroDbSkip(), AnimeSkip())
+        private val introDb = IntroDbSkip()
+        private val skipApis: List<SkipAPI> = listOf(AniSkip(), TheIntroDBSkip(), introDb, AnimeSkip())
         private data class CachedStamps(val durationMs: Long, val hasNext: Boolean, val stamps: List<VideoSkipStamp>)
         private val cachedStamps = ConcurrentHashMap<Pair<String, Int>, CachedStamps>()
+
+        internal suspend fun resolveOpenCredits(
+            data: LoadResponse,
+            episode: ResultEpisode,
+            durationMs: Long,
+            primary: List<VideoSkipStamp>,
+        ): List<VideoSkipStamp> {
+            if (data.type !in introDb.supportedTypes) return primary
+            val timestamps = primary.map { it.timestamp }
+            val corroborated = corroborateNexoCredits(timestamps, durationMs) {
+                safeAsync { introDb.stamps(data, episode, durationMs) }
+            }
+            if (corroborated === timestamps) return primary
+            val updated = primary.zip(corroborated) { current, timestamp ->
+                if (current.timestamp === timestamp) current else current.copy(timestamp = timestamp)
+            }
+            cachedStamps.computeIfPresent(episode.apiName to episode.id) { _, entry ->
+                if (entry.durationMs == durationMs && entry.hasNext && entry.stamps === primary) entry.copy(stamps = updated)
+                else entry
+            }
+            return updated
+        }
 
         /** Get all video timestamps from an episode */
         suspend fun videoStamps(

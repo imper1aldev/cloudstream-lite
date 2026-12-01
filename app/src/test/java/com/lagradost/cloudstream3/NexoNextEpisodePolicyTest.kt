@@ -2,14 +2,17 @@ package com.lagradost.cloudstream3
 
 import com.lagradost.cloudstream3.ui.lite.NexoCredits
 import com.lagradost.cloudstream3.ui.lite.NexoNextEpisodeCountdown
+import com.lagradost.cloudstream3.ui.lite.corroborateNexoCredits
 import com.lagradost.cloudstream3.ui.lite.findNexoCredits
 import com.lagradost.cloudstream3.ui.lite.nexoNextPreloadPosition
 import com.lagradost.cloudstream3.utils.videoskip.SkipStamp
 import com.lagradost.cloudstream3.utils.videoskip.SkipType
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,6 +34,37 @@ class NexoNextEpisodePolicyTest {
         assertNull(findNexoCredits(listOf(stamp.copy(type = SkipType.MixedEnding)), 1_000_000))
         val preview = SkipStamp(SkipType.Preview, 960_000, 990_000)
         assertNull(findNexoCredits(listOf(stamp, preview), 1_000_000))
+    }
+
+    @Test fun corroboratesOpenCreditsWithAnExplicitEndOnTheSameCut() = runBlocking {
+        val duration = 3_582_000L
+        val recap = SkipStamp(SkipType.Recap, 0, 10_000)
+        val openCredits = SkipStamp(SkipType.Credits, 3_312_513, duration)
+        val alternative = SkipStamp(SkipType.Ending, 3_312_000, duration, reportedEnd = true)
+
+        val corroborated = corroborateNexoCredits(listOf(recap, openCredits), duration) { listOf(alternative) }
+
+        assertEquals(listOf(recap, openCredits.copy(reportedEnd = true)), corroborated)
+        assertEquals(NexoCredits(3_312_513, duration), findNexoCredits(corroborated, duration))
+    }
+
+    @Test fun keepsOpenCreditsUnverifiedWhenTheOtherCutDisagrees() = runBlocking {
+        val duration = 3_582_000L
+        val stamps = listOf(SkipStamp(SkipType.Credits, 3_312_513, duration))
+        val alternative = SkipStamp(SkipType.Ending, 3_312_000, duration, reportedEnd = true)
+
+        assertSame(stamps, corroborateNexoCredits(stamps, duration) { listOf(alternative.copy(startMs = 3_300_000)) })
+        assertSame(stamps, corroborateNexoCredits(stamps, duration) { listOf(alternative.copy(endMs = 3_570_000)) })
+    }
+
+    @Test fun doesNotQueryAgainForKnownCreditsOrForAnEndingWithAPreview() = runBlocking {
+        val duration = 3_582_000L
+        val credits = SkipStamp(SkipType.Credits, 3_312_513, duration)
+        val explicit = listOf(credits.copy(reportedEnd = true))
+        val withPreview = listOf(credits, SkipStamp(SkipType.Preview, 3_490_000, 3_540_000))
+
+        assertSame(explicit, corroborateNexoCredits(explicit, duration) { error("Explicit credits need no second request") })
+        assertSame(withPreview, corroborateNexoCredits(withPreview, duration) { error("A preview already rules out early autoplay") })
     }
 
     @Test fun waitsForWatchedCreditsAndAnAvailableLinkAndFreezesWhilePaused() {

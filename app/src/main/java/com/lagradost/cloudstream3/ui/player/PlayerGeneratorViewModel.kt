@@ -362,7 +362,7 @@ class PlayerGeneratorViewModel : ViewModel() {
         if (state.stamps.isNotEmpty()) modifyState { copy(stamps = persistentListOf()) }
     }
 
-    fun loadStamps(duration: Long) {
+    fun loadStamps(duration: Long, corroborateCredits: Boolean = false) {
         val request = stampGeneration.incrementAndGet()
         currentStampJob?.cancel()
         val video = state
@@ -381,13 +381,17 @@ class PlayerGeneratorViewModel : ViewModel() {
                 genState.nextMeta != null
             )
 
-            /** Avoid adding stamps to the wrong video */
-            modifyState {
-                if (request != stampGeneration.get() || instance != video.instance || id != generatorState?.id) {
-                    this
-                } else {
-                    set(stamps)
+            fun publish(result: List<VideoSkipStamp>) {
+                /** Avoid adding stamps to the wrong video */
+                modifyState {
+                    if (request != stampGeneration.get() || instance != video.instance || id != generatorState?.id) this
+                    else set(result)
                 }
+            }
+            publish(stamps)
+            if (corroborateCredits && genState.nextMeta != null) {
+                val revised = SkipAPI.resolveOpenCredits(page, meta, duration, stamps)
+                if (revised !== stamps) publish(revised)
             }
         }
     }
