@@ -26,6 +26,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.fragment.findNavController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.utils.UIHelper.hideKeyboard
 import com.lagradost.cloudstream3.R
@@ -34,6 +35,7 @@ import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
 import com.lagradost.cloudstream3.ui.lite.*
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
 import com.lagradost.cloudstream3.utils.BaseComposeFragment
+import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
 import kotlinx.coroutines.delay
 
 class SearchFragment2 : BaseComposeFragment() {
@@ -67,6 +69,7 @@ class SearchFragment2 : BaseComposeFragment() {
         val gridState = rememberLazyGridState()
         val focusRequester = remember { FocusRequester() }
         val keyboard = LocalSoftwareKeyboardController.current
+        var clearHistoryAccount by remember { mutableStateOf<String?>(null) }
         var requestFocus by rememberSaveable { mutableStateOf(arguments?.getBoolean("lite_focus_search") == true) }
         LaunchedEffect(Unit) {
             if (requestFocus) {
@@ -77,7 +80,7 @@ class SearchFragment2 : BaseComposeFragment() {
             }
         }
         val results by model.searchResponse.liteState()
-        val history by model.currentHistory.liteState()
+        val history by model.accountHistory.liteState()
         val moreError by model.moreError.liteState(false)
         val moreLoading by model.moreLoading.liteState(false)
         fun search() {
@@ -85,9 +88,10 @@ class SearchFragment2 : BaseComposeFragment() {
             model.searchAndCancel(query.trim(), setOf(ALLOWED_PLUGIN_API_NAME), ignoreSettings = true)
         }
         LaunchedEffect(query) {
-            model.updateHistory()
-            if (query.trim().length < 2) model.clearSearch()
-            else if (query.trim() != model.lastQuery || model.searchResponse.value == null) {
+            if (query.trim().length < 2) {
+                model.clearSearch()
+                model.updateHistory()
+            } else if (query.trim() != model.lastQuery || model.searchResponse.value == null) {
                 delay(500)
                 gridState.requestScrollToItem(0)
                 search()
@@ -104,12 +108,34 @@ class SearchFragment2 : BaseComposeFragment() {
                 }
                 OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
                     label = { Text(stringResource(R.string.title_search)) },
+                    trailingIcon = if (query.isEmpty()) null else ({
+                        IconButton(onClick = { query = ""; keyboard?.hide() }) {
+                            Icon(painterResource(R.drawable.ic_baseline_close_24), stringResource(R.string.nexo_clear_query))
+                        }
+                    }),
                     modifier = Modifier.weight(1f).focusRequester(focusRequester))
             }
             if (query.trim().length < 2) {
-                LazyColumn {
-                    items(history.orEmpty(), key = { it.key }) { item ->
-                        TextButton(onClick = { query = item.searchText }) { Text(item.searchText) }
+                val recent = history?.takeIf { it.account == currentAccount }
+                if (recent != null && recent.items.isNotEmpty()) {
+                    TextButton(onClick = {
+                        keyboard?.hide()
+                        clearHistoryAccount = recent.account
+                    }, modifier = Modifier.align(Alignment.End).padding(horizontal = LiteSpacing.screenPadding)) {
+                        Text(stringResource(R.string.clear_history))
+                    }
+                    LazyColumn(Modifier.padding(horizontal = LiteSpacing.screenPadding)) {
+                        items(recent.items, key = { it.key }) { item ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { if (recent.account == currentAccount) query = item.searchText }, modifier = Modifier.weight(1f)) {
+                                    Text(item.searchText, Modifier.fillMaxWidth(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(onClick = { model.removeFromHistory(recent.account, item.key) }, modifier = Modifier.size(48.dp)) {
+                                    Icon(painterResource(R.drawable.ic_baseline_close_24),
+                                        stringResource(R.string.nexo_remove_search, item.searchText))
+                                }
+                            }
+                        }
                     }
                 }
             } else when (val current = results) {
@@ -122,6 +148,25 @@ class SearchFragment2 : BaseComposeFragment() {
                         pageKey = current.value.currentPage, onLoadMore = { model.loadMore() }, state = gridState)
                 }
             }
+        }
+        LaunchedEffect(history?.account) {
+            if (clearHistoryAccount != currentAccount) clearHistoryAccount = null
+        }
+        clearHistoryAccount?.takeIf { it == currentAccount }?.let { account ->
+            AlertDialog(
+                onDismissRequest = { clearHistoryAccount = null },
+                title = { Text(stringResource(R.string.clear_history)) },
+                text = { Text(stringResource(R.string.nexo_clear_search_history_message)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        clearHistoryAccount = null
+                        model.clearHistory(account)
+                    }) { Text(stringResource(R.string.sort_clear)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { clearHistoryAccount = null }) { Text(stringResource(R.string.cancel)) }
+                },
+            )
         }
     }
 }

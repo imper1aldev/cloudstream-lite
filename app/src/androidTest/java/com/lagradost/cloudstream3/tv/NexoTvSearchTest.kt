@@ -75,7 +75,7 @@ class NexoTvSearchTest {
             env.await(scenario,"Search recreation lost query/selection") { it.currentFocus?.contentDescription=="new 31" && it.findViewById<EditText>(env.id("nexo_tv_search_input"))?.text?.toString()=="new" }
             assertEquals(calls,provider.requests.size)
             query("")
-            env.await(scenario,"History missing") { it.findViewById<android.widget.LinearLayout>(env.id("nexo_tv_search_history"))?.childCount?.let { n -> n>0 }==true }
+            env.await(scenario,"History missing") { it.findViewById<RecyclerView>(env.id("nexo_tv_search_history"))?.adapter?.itemCount?.let { n -> n>0 }==true }
             scenario.onActivity { it.findViewById<View>(env.id("nexo_tv_search_back")).performClick() }
             env.await(scenario,"Search exit failed") { nav(it).currentDestination?.id==R.id.navigation_home }
         } }
