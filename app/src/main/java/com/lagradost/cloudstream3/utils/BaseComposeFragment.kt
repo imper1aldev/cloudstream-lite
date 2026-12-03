@@ -5,6 +5,8 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.Fragment
 import com.lagradost.cloudstream3.R
@@ -17,11 +19,21 @@ import com.lagradost.cloudstream4.compose.Screen
 import com.lagradost.cloudstream4.compose.createComposeView
 
 abstract class BaseComposeFragment : Fragment(), Screen {
+    protected open val reserveTopInset = false
+    protected open val composeViewId = View.NO_ID
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
-    ): View = createComposeView(inflater, container, savedInstanceState)
+    ): View {
+        val content = createComposeView(inflater, container, savedInstanceState).apply { id = composeViewId }
+        // Keep the window inset listener on the host, independent of Compose's own inset handling.
+        if (!reserveTopInset) return content
+        return FrameLayout(inflater.context).apply {
+            addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -29,7 +41,8 @@ abstract class BaseComposeFragment : Fragment(), Screen {
             fixSystemBarsPadding(
                 view,
                 padLeft = isLayout(TV or EMULATOR),
-                padBottom = isLandscape()
+                padBottom = isLandscape(),
+                reserveTopInset = reserveTopInset,
             )
         }
     }
@@ -39,8 +52,14 @@ abstract class BaseComposeFragment : Fragment(), Screen {
         fixSystemBarsPadding(
             view,
             padLeft = isLayout(TV or EMULATOR),
-            padBottom = isLandscape()
+            padBottom = isLandscape(),
+            reserveTopInset = reserveTopInset,
         )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (reserveTopInset && !isLayout(TV or EMULATOR)) view?.let(ViewCompat::requestApplyInsets)
     }
 }
 

@@ -1,12 +1,12 @@
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="24dp" android:background="#0E1014">
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="24dp" android:background="#0E1014">
  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
   <TextView android:id="@+id/nexo_tv_search_back" style="@style/NexoTvAction" android:text="@string/go_back" />
   <EditText android:id="@+id/nexo_tv_search_input" android:layout_width="0dp" android:layout_weight="1" android:layout_height="56dp" android:hint="@string/title_search" android:textColor="#FFFFFF" android:textColorHint="#BDC2CF" android:textSize="22sp" android:singleLine="true" android:inputType="text" android:imeOptions="actionSearch" android:nextFocusLeft="@id/nexo_tv_search_back" android:nextFocusDown="@id/nexo_tv_search_grid" />
+  <androidx.appcompat.widget.AppCompatImageButton android:id="@+id/nexo_tv_search_clear_query" android:layout_width="56dp" android:layout_height="56dp" android:background="@drawable/nexo_tv_text_focus" android:contentDescription="@string/nexo_clear_query" android:focusable="true" android:nextFocusLeft="@id/nexo_tv_search_input" android:src="@drawable/ic_baseline_close_24" android:visibility="gone" app:tint="@android:color/white" />
  </LinearLayout>
  <TextView android:id="@+id/nexo_tv_search_message" android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="12dp" android:textColor="#D5D8E0" android:textSize="18sp" />
- <androidx.core.widget.NestedScrollView android:id="@+id/nexo_tv_search_history_scroll" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
-  <LinearLayout android:id="@+id/nexo_tv_search_history" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" />
- </androidx.core.widget.NestedScrollView>
+ <TextView android:id="@+id/nexo_tv_search_clear_history" style="@style/NexoTvAction" android:layout_gravity="end" android:text="@string/clear_history" android:nextFocusUp="@id/nexo_tv_search_input" android:visibility="gone" />
+ <androidx.recyclerview.widget.RecyclerView android:id="@+id/nexo_tv_search_history" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:visibility="gone" />
  <androidx.recyclerview.widget.RecyclerView android:id="@+id/nexo_tv_search_grid" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:padding="8dp" android:clipChildren="false" android:clipToPadding="false" android:visibility="gone" />
  <TextView android:id="@+id/nexo_tv_search_retry" style="@style/NexoTvAction" android:text="@string/retry" android:visibility="gone" />
 </LinearLayout>

@@ -30,6 +30,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.jetbrains.annotations.Contract
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 typealias VideoLink = Pair<ExtractorLink?, ExtractorUri?>
 
@@ -243,10 +244,9 @@ class PlayerGeneratorViewModel : ViewModel() {
     private val _currentSubtitleYear = MutableLiveData<Int?>(null)
     val currentSubtitleYear: LiveData<Int?> = _currentSubtitleYear
 
-    /**
-     * Save the Episode ID to prevent starting multiple link loading Jobs when preloading links.
-     */
-    private var currentLoadingEpisodeId: Int? = null
+    private var nextLinksJob: Job? = null
+    private var nextLinksAttemptInstance: Int? = null
+    private var nextLinksMayRetry = false
 
     var forceClearCache = false
 
@@ -279,34 +279,52 @@ class PlayerGeneratorViewModel : ViewModel() {
     }
 
     fun preLoadNextLinks() {
-        val id = generator?.getId(episodeIndex)
-        // Do not preload if already loading
-        if (id == currentLoadingEpisodeId) return
+        val source = generator ?: return
+        val offset = episodeIndex + 1
+        val instance = state.instance
+        if (forceClearCache || !source.hasCache || source.getId(offset) == null || nextLinksJob?.isCompleted == false) return
+        val firstAttempt = nextLinksAttemptInstance != instance
+        if (!firstAttempt && (!nextLinksMayRetry || nextLinksJob?.isCancelled != true)) return
+        nextLinksAttemptInstance = instance
+        // A foreground return can resume an interrupted preload once. A completed attempt needs no retry.
+        nextLinksMayRetry = firstAttempt
+        val cache = nextLinksCache()
+        if (cache != null && synchronized(cache) { cache.isFresh() && cache.saturated }) {
+            nextLinksJob = null
+            return
+        }
 
         Log.i(TAG, "preLoadNextLinks")
-        currentJob?.cancel()
-        currentLoadingEpisodeId = id
+        nextLinksJob = viewModelScope.launch {
+            safeApiCall {
+                source.generateLinks(
+                    sourceTypes = LOADTYPE_INAPP,
+                    clearCache = false,
+                    isCasting = false,
+                    callback = {},
+                    subtitleCallback = {},
+                    offset = offset,
+                )
+            }
+        }
+    }
 
-        currentJob = viewModelScope.launch {
-            try {
-                if (generator?.hasCache == true && generator?.hasNext(episodeIndex) == true) {
-                    safeApiCall {
-                        generator?.generateLinks(
-                            sourceTypes = LOADTYPE_INAPP,
-                            clearCache = false,
-                            isCasting = false,
-                            callback = {},
-                            subtitleCallback = {},
-                            offset = episodeIndex + 1
-                        )
-                    }
-                }
-            } catch (t: Throwable) {
-                logError(t)
-            } finally {
-                if (currentLoadingEpisodeId == id) {
-                    currentLoadingEpisodeId = null
-                }
+    fun cancelNextLinks() {
+        nextLinksJob?.cancel()
+    }
+
+    private fun nextLinksCache(): Cache? {
+        val next = state.generatorState?.nextMeta as? ResultEpisode ?: return null
+        return RepoLinkGenerator.cache[next.apiName to next.id]
+    }
+
+    fun hasFreshPlayableNextLinks(qualityProfile: Int): Boolean {
+        if (forceClearCache) return false
+        val cache = nextLinksCache() ?: return false
+        val hideNegative = QualityDataHelper.getProfileSetting(qualityProfile, ProfileSettings.HideNegativeSources)
+        return synchronized(cache) {
+            cache.isFresh() && cache.linkCache.any {
+                it.type in LOADTYPE_INAPP && (!hideNegative || getLinkPriority(qualityProfile, it) >= 0)
             }
         }
     }
@@ -318,6 +336,7 @@ class PlayerGeneratorViewModel : ViewModel() {
 
     fun attachGenerator(newGenerator: VideoGenerator<*>, index: Int) {
         Log.i(TAG, "attachGenerator with generator=$newGenerator and index=$index")
+        cancelNextLinks()
         generator = newGenerator
         episodeIndex = index
     }
@@ -335,10 +354,20 @@ class PlayerGeneratorViewModel : ViewModel() {
 
     private var currentJob: Job? = null
     private var currentStampJob: Job? = null
+    private val stampGeneration = AtomicInteger()
 
-    fun loadStamps(duration: Long) {
+    fun clearStamps() {
+        stampGeneration.incrementAndGet()
+        currentStampJob?.cancel()
+        if (state.stamps.isNotEmpty()) modifyState { copy(stamps = persistentListOf()) }
+    }
+
+    fun loadStamps(duration: Long, corroborateCredits: Boolean = false) {
+        val request = stampGeneration.incrementAndGet()
+        currentStampJob?.cancel()
+        val video = state
         currentStampJob = ioSafe {
-            val genState = state.generatorState ?: return@ioSafe
+            val genState = video.generatorState ?: return@ioSafe
             val meta = genState.meta
             val page = genState.response
             val id = genState.id
@@ -349,16 +378,20 @@ class PlayerGeneratorViewModel : ViewModel() {
                 page,
                 meta,
                 duration,
-                hasNextEpisode() ?: false
+                genState.nextMeta != null
             )
 
-            /** Avoid adding stamps to the wrong video */
-            modifyState {
-                if (id != this.generatorState?.id) {
-                    this
-                } else {
-                    set(stamps)
+            fun publish(result: List<VideoSkipStamp>) {
+                /** Avoid adding stamps to the wrong video */
+                modifyState {
+                    if (request != stampGeneration.get() || instance != video.instance || id != generatorState?.id) this
+                    else set(result)
                 }
+            }
+            publish(stamps)
+            if (corroborateCredits && genState.nextMeta != null) {
+                val revised = SkipAPI.resolveOpenCredits(page, meta, duration, stamps)
+                if (revised !== stamps) publish(revised)
             }
         }
     }
@@ -383,6 +416,9 @@ class PlayerGeneratorViewModel : ViewModel() {
 
     fun loadLinks(sourceTypes: Set<ExtractorLinkType> = LOADTYPE_INAPP) {
         Log.i(TAG, "loadLinks with generator=$generator and index=$episodeIndex")
+        cancelNextLinks()
+        stampGeneration.incrementAndGet()
+        currentStampJob?.cancel()
         currentJob?.cancel()
         val index = episodeIndex
 

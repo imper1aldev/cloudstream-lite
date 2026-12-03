@@ -8,8 +8,8 @@ import android.view.ViewTreeObserver
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.doOnLayout
@@ -21,6 +21,7 @@ import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
@@ -30,6 +31,8 @@ import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
 import com.lagradost.cloudstream3.ui.GrdLayoutManager
 import com.lagradost.cloudstream3.ui.search.SearchViewModel
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
+import com.lagradost.cloudstream3.utils.AppContextUtils.setDefaultFocus
+import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -38,6 +41,10 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
     private val model: SearchViewModel by viewModels()
     private var binding: NexoTvSearchBinding? = null
     private var cards: NexoTvCardAdapter? = null
+    private var recent: NexoTvSearchHistoryAdapter? = null
+    private var historyAccount: String? = null
+    private var clearHistoryDialog: AlertDialog? = null
+    private var removedHistoryPosition: Int? = null
     private var query = ""
     private var anchor: TvFocusAnchor? = null
     private var scroll: Parcelable? = null
@@ -58,7 +65,7 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
     override fun onViewCreated(view: View, state: Bundle?) {
         val ui = NexoTvSearchBinding.bind(view)
         binding = ui
-        cancelNexoTvPendingFocus(ui.root, ui.nexoTvSearchInput, ui.nexoTvSearchBack, ui.nexoTvSearchRetry) {
+        cancelNexoTvPendingFocus(ui.root, ui.nexoTvSearchInput, ui.nexoTvSearchBack, ui.nexoTvSearchRetry, ui.nexoTvSearchClearQuery) {
             returning = false; focusResults = false
         }
         val adapter = NexoTvCardAdapter(false, { item ->
@@ -94,7 +101,7 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
                 model.clearSearch() // Invalidate an old generation immediately, including during debounce.
                 render()
                 if (query.trim().length >= 2) debounce = viewLifecycleOwner.lifecycleScope.launch { delay(500); search() }
-                model.updateHistory()
+                else model.updateHistory()
             }
             setOnEditorActionListener { _, action, event ->
                 if (action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_DONE || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
@@ -105,6 +112,33 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
         }
         ui.nexoTvSearchBack.setOnClickListener { exit() }
         ui.nexoTvSearchBack.setOnFocusChangeListener { _, has -> if (has) bindRail(ui.nexoTvSearchInput.id) }
+        ui.nexoTvSearchClearQuery.setOnClickListener {
+            ui.nexoTvSearchInput.text.clear()
+            hideKeyboard()
+            ui.nexoTvSearchInput.requestFocus()
+        }
+        ui.nexoTvSearchClearHistory.setOnClickListener { confirmClearHistory() }
+        ui.nexoTvSearchClearHistory.setOnFocusChangeListener { view, has -> if (has) bindRail(view.id) }
+        val recentAdapter = NexoTvSearchHistoryAdapter(
+            open = open@{ item ->
+                if (historyAccount != currentAccount) return@open
+                ui.nexoTvSearchInput.setText(item.searchText)
+                debounce?.cancel()
+                focusResults = true
+                hideKeyboard()
+                search()
+            },
+            remove = remove@{ item, position ->
+                val account = historyAccount?.takeIf { it == currentAccount } ?: return@remove
+                removedHistoryPosition = position
+                model.removeFromHistory(account, item.key)
+            },
+            focused = ::bindRail,
+        )
+        recent = recentAdapter
+        ui.nexoTvSearchHistory.layoutManager = LinearLayoutManager(requireContext())
+        ui.nexoTvSearchHistory.itemAnimator = null
+        ui.nexoTvSearchHistory.adapter = recentAdapter
         ui.nexoTvSearchRetry.setOnClickListener {
             if (model.moreError.value == true && model.lastQuery == query.trim()) {
                 anchor?.let { saved -> val index = resolveTvFocusIndex(adapter.currentList.map { it.tvItemKey }, saved); index?.let { ui.nexoTvSearchGrid.findViewHolderForAdapterPosition(it)?.itemView?.requestFocus() } }
@@ -114,14 +148,24 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
         model.searchResponse.observe(viewLifecycleOwner) { render() }
         model.moreLoading.observe(viewLifecycleOwner) { renderStatus() }
         model.moreError.observe(viewLifecycleOwner) { renderStatus() }
-        model.currentHistory.observe(viewLifecycleOwner) { history ->
-            ui.nexoTvSearchHistory.removeAllViews()
-            history.forEach { item ->
-                ui.nexoTvSearchHistory.addView(TextView(requireContext(), null, 0, R.style.NexoTvAction).apply {
-                    id = View.generateViewId(); text = item.searchText
-                    setOnClickListener { ui.nexoTvSearchInput.setText(item.searchText); debounce?.cancel(); focusResults = true; hideKeyboard(); search() }
-                    setOnFocusChangeListener { _, has -> if (has) bindRail(ui.nexoTvSearchInput.id) }
-                })
+        model.accountHistory.observe(viewLifecycleOwner) { snapshot ->
+            if (snapshot.account != currentAccount) return@observe
+            if (historyAccount != snapshot.account) {
+                historyAccount = null
+                removedHistoryPosition = null
+                clearHistoryDialog?.dismiss()
+                updateHistoryVisibility(ui)
+            }
+            val history = snapshot.items
+            recentAdapter.submitList(history) {
+                if (binding !== ui || snapshot.account != currentAccount) return@submitList
+                historyAccount = snapshot.account
+                updateHistoryVisibility(ui)
+                val removed = removedHistoryPosition ?: return@submitList
+                removedHistoryPosition = null
+                if (query.trim().length >= 2) return@submitList
+                if (history.isEmpty()) ui.nexoTvSearchInput.requestFocus()
+                else focusHistoryRow(ui, removed.coerceIn(history.indices))
             }
         }
         requireActivity().onBackPressedDispatcher.addCallback(viewLifecycleOwner, object : OnBackPressedCallback(true) {
@@ -143,10 +187,57 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
         model.reloadRepos()
         model.searchAndCancel(query.trim(), setOf(ALLOWED_PLUGIN_API_NAME), ignoreSettings = true)
     }
+
+    private fun confirmClearHistory() {
+        val account = historyAccount?.takeIf { it == currentAccount } ?: return
+        hideKeyboard()
+        clearHistoryDialog = AlertDialog.Builder(requireContext())
+            .setTitle(R.string.clear_history)
+            .setMessage(R.string.nexo_clear_search_history_message)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.sort_clear) { _, _ ->
+                if (account == currentAccount) {
+                    removedHistoryPosition = 0
+                    model.clearHistory(account)
+                }
+            }
+            .show().also { dialog ->
+                dialog.setOnDismissListener { clearHistoryDialog = null }
+                dialog.setDefaultFocus()
+            }
+    }
+
+    private fun updateHistoryVisibility(ui: NexoTvSearchBinding) {
+        val showHistory = query.trim().length < 2
+        val hasHistory = showHistory && historyAccount == currentAccount && (recent?.itemCount ?: 0) > 0
+        ui.nexoTvSearchClearQuery.isVisible = query.isNotEmpty()
+        ui.nexoTvSearchClearHistory.isVisible = hasHistory
+        ui.nexoTvSearchHistory.isVisible = hasHistory
+        ui.nexoTvSearchInput.nextFocusRightId = if (query.isNotEmpty()) ui.nexoTvSearchClearQuery.id else View.NO_ID
+        ui.nexoTvSearchInput.nextFocusDownId = when {
+            hasHistory -> ui.nexoTvSearchClearHistory.id
+            !showHistory -> ui.nexoTvSearchGrid.id
+            else -> View.NO_ID
+        }
+    }
+
+    private fun focusHistoryRow(ui: NexoTvSearchBinding, position: Int) {
+        val list = ui.nexoTvSearchHistory
+        fun request(): Boolean {
+            if (binding !== ui || !list.isShown || !isResumed) return false
+            val row = list.findViewHolderForAdapterPosition(position) as? NexoTvSearchHistoryAdapter.Row
+            return row?.binding?.historyQuery?.requestFocus() == true
+        }
+        if (!request()) {
+            list.scrollToPosition(position)
+            list.doOnNextLayout { request() }
+        }
+    }
+
     private fun render() {
         val ui = binding ?: return
         val history = query.trim().length < 2
-        ui.nexoTvSearchHistoryScroll.isVisible = history
+        updateHistoryVisibility(ui)
         val results = if (model.lastQuery == query.trim()) (model.searchResponse.value as? Resource.Success)?.value else null
         ui.nexoTvSearchGrid.isVisible = !history && results?.list?.isNotEmpty() == true
         cards?.submitList(results?.list?.toList().orEmpty()) {
@@ -224,7 +315,14 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
         hideKeyboard()
         scroll = binding?.nexoTvSearchGrid?.layoutManager?.onSaveInstanceState() ?: scroll
         releaseRail?.invoke(); releaseRail = null
-        binding?.nexoTvSearchGrid?.adapter = null; cards = null; binding = null
+        binding?.nexoTvSearchGrid?.adapter = null
+        binding?.nexoTvSearchHistory?.adapter = null
+        recent = null
+        historyAccount = null
+        clearHistoryDialog?.dismiss()
+        removedHistoryPosition = null
+        cards = null
+        binding = null
         super.onDestroyView()
     }
 }

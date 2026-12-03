@@ -45,6 +45,8 @@ class AniSkip : SkipAPI() {
                 type = skipType,
                 startMs = start,
                 endMs = end,
+                reportedEnd = stamp.episodeLength.isFinite() && stamp.episodeLength > 0,
+                reportedDurationMs = (stamp.episodeLength * 1000).toLong(),
             )
         }
     }

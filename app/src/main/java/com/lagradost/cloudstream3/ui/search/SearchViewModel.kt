@@ -3,10 +3,13 @@ package com.lagradost.cloudstream3.ui.search
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.map
 import androidx.lifecycle.viewModelScope
 import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKeys
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKey
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKeys
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.SearchResponse
@@ -19,10 +22,15 @@ import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
+import com.lagradost.cloudstream3.utils.DataStoreHelper.selectedAccountNumberFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 
@@ -31,6 +39,9 @@ data class ExpandableSearchList(
 )
 
 const val SEARCH_HISTORY_KEY = "search_history"
+
+internal data class AccountSearchHistory(val account: String, val items: List<SearchHistoryItem>)
+private val searchHistoryLock = Mutex()
 
 class SearchViewModel : ViewModel() {
     private val _searchResponse: MutableLiveData<Resource<ExpandableSearchList>> =
@@ -41,8 +52,20 @@ class SearchViewModel : ViewModel() {
         MutableLiveData()
     val currentSearch: LiveData<Map<String, ExpandableSearchList>> get() = _currentSearch
 
-    private val _currentHistory: MutableLiveData<List<SearchHistoryItem>> = MutableLiveData()
-    val currentHistory: LiveData<List<SearchHistoryItem>> get() = _currentHistory
+    private val _accountHistory = MutableLiveData<AccountSearchHistory>()
+    internal val accountHistory: LiveData<AccountSearchHistory> = _accountHistory
+    val currentHistory: LiveData<List<SearchHistoryItem>> = accountHistory.map { it.items }
+
+    init {
+        viewModelScope.launch {
+            selectedAccountNumberFlow.map { currentAccount }.distinctUntilChanged().collect { account ->
+                if (_accountHistory.value?.account != account) {
+                    _accountHistory.value = AccountSearchHistory(account, emptyList())
+                    updateHistory()
+                }
+            }
+        }
+    }
 
     private val _searchSuggestions: MutableLiveData<List<String>> = MutableLiveData()
     val searchSuggestions: LiveData<List<String>> get() = _searchSuggestions
@@ -82,14 +105,31 @@ class SearchViewModel : ViewModel() {
     ) {
         currentSearchIndex++
         onGoingSearch?.cancel()
-        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch)
+        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch, currentAccount)
     }
 
-    fun updateHistory() = ioSafe {
-        val items = getKeys("$currentAccount/$SEARCH_HISTORY_KEY")?.mapNotNull {
-            getKey<SearchHistoryItem>(it)
-        }?.sortedByDescending { it.searchedAt } ?: emptyList()
-        _currentHistory.postValue(items)
+    fun updateHistory() = updateStoredHistory(currentAccount) {}
+
+    fun removeFromHistory(account: String, key: String) = updateStoredHistory(account) { folder ->
+        removeKey(folder, key)
+    }
+
+    fun clearHistory(account: String) = updateStoredHistory(account) { folder ->
+        removeKeys(folder)
+    }
+
+    private fun updateStoredHistory(account: String, change: (String) -> Unit) = viewModelScope.launchSafe {
+        // Serialize the mutation and publication so an older read cannot restore deleted rows.
+        searchHistoryLock.withLock {
+            if (account != currentAccount) return@withLock
+            val folder = "$account/$SEARCH_HISTORY_KEY"
+            val items = withContext(Dispatchers.IO) {
+                change(folder)
+                getKeys(folder).orEmpty().mapNotNull { getKey<SearchHistoryItem>(it) }
+                    .sortedByDescending { it.searchedAt }
+            }
+            if (account == currentAccount) _accountHistory.value = AccountSearchHistory(account, items)
+        }
     }
 
     /**
@@ -221,8 +261,9 @@ class SearchViewModel : ViewModel() {
     private fun search(
         query: String,
         providersActive: Set<String>,
-        ignoreSettings: Boolean = false,
-        isQuickSearch: Boolean = false,
+        ignoreSettings: Boolean,
+        isQuickSearch: Boolean,
+        account: String,
     ) =
         viewModelScope.launchSafe {
             val currentIndex = currentSearchIndex
@@ -232,17 +273,20 @@ class SearchViewModel : ViewModel() {
             }
 
             if (!isQuickSearch) {
-                val key = query.hashCode().toString()
-                setKey(
-                    "$currentAccount/$SEARCH_HISTORY_KEY",
-                    key,
-                    SearchHistoryItem(
-                        searchedAt = System.currentTimeMillis(),
-                        searchText = query,
-                        type = emptyList(), // TODO implement tv type
-                        key = key,
+                searchHistoryLock.withLock {
+                    if (account != currentAccount) return@withLock
+                    val key = query.hashCode().toString()
+                    setKey(
+                        "$account/$SEARCH_HISTORY_KEY",
+                        key,
+                        SearchHistoryItem(
+                            searchedAt = System.currentTimeMillis(),
+                            searchText = query,
+                            type = emptyList(), // TODO implement tv type
+                            key = key,
+                        )
                     )
-                )
+                }
             }
 
             _searchResponse.postValue(Resource.Loading())

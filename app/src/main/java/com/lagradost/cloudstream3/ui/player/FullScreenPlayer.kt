@@ -1293,12 +1293,16 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
         return true
     }
 
+    protected open fun playerActionHasFocus(): Boolean = false
+
     private fun handleKeyEvent(event: KeyEvent, hasNavigated: Boolean): Boolean {
+        val keyCode = event.keyCode
+        if (playerActionHasFocus() && (keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == KeyEvent.KEYCODE_ENTER)) return false
         if (hasNavigated) {
             autoHide()
             return false
         }
-        val keyCode = event.keyCode
 
         if (event.action == KeyEvent.ACTION_DOWN) {
             val value = handleKeyDownEvent(keyCode)
