@@ -29,6 +29,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,13 +59,13 @@ import com.lagradost.cloudstream3.ui.lite.openLiteSearch
 import com.lagradost.cloudstream3.ui.lite.LiteGrid
 import com.lagradost.cloudstream3.ui.lite.liteState
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetState
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.appcompat.app.AlertDialog
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.plugins.ensureAllowedProvider
 import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
@@ -248,7 +249,7 @@ object HomeScreen : Screen {
         var anchorUrl by rememberSaveable { mutableStateOf<String?>(null) }
         var anchorIndex by rememberSaveable { mutableStateOf(0) }
         var anchorOffset by rememberSaveable { mutableStateOf(0) }
-        var sheetExpanded by rememberSaveable { mutableStateOf(false) }
+        var savedSheetValue by rememberSaveable { mutableStateOf(SheetValue.Hidden) }
         if (row == null || row.list.list.isEmpty()) return
         val items = row.list.list
         val gridState = remember {
@@ -256,8 +257,28 @@ object HomeScreen : Screen {
             val initialIndex = if (matchingIndex >= 0) matchingIndex else anchorIndex.coerceIn(items.indices)
             LazyGridState(initialIndex, anchorOffset)
         }
-        val sheetState = rememberModalBottomSheetState()
-        val restoreExpanded = remember { sheetExpanded }
+        val density by rememberUpdatedState(LocalDensity.current)
+        val sheetState = remember {
+            val initialValue = savedSheetValue
+            var openingExpanded = initialValue == SheetValue.Expanded
+            // Keep the existing modal anchors and gesture thresholds with an explicit initial value.
+            @Suppress("DEPRECATION")
+            SheetState(
+                skipPartiallyExpanded = false,
+                positionalThreshold = { with(density) { 56.dp.toPx() } },
+                velocityThreshold = { with(density) { 125.dp.toPx() } },
+                initialValue = initialValue,
+                confirmValueChange = { target ->
+                    if (openingExpanded && target != SheetValue.Hidden) {
+                        openingExpanded = false
+                        // Material calls show() after measuring, even when already expanded.
+                        target == SheetValue.Expanded
+                    } else {
+                        true
+                    }
+                },
+            )
+        }
 
         fun saveGridPosition() {
             val index = gridState.firstVisibleItemIndex
@@ -272,16 +293,8 @@ object HomeScreen : Screen {
             snapshotFlow { gridState.layoutInfo }.collect { saveGridPosition() }
         }
         LaunchedEffect(sheetState) {
-            if (restoreExpanded) {
-                // Material3 opens a new modal at its partial anchor when it has one.
-                snapshotFlow {
-                    sheetState.hasExpandedState && sheetState.isVisible && !sheetState.isAnimationRunning &&
-                        (!sheetState.hasPartiallyExpandedState || sheetState.currentValue == SheetValue.PartiallyExpanded)
-                }.first { it }
-                sheetState.expand()
-            }
             snapshotFlow { sheetState.currentValue }.collect {
-                if (it != SheetValue.Hidden) sheetExpanded = it == SheetValue.Expanded
+                if (it != SheetValue.Hidden) savedSheetValue = it
             }
         }
 
@@ -295,7 +308,8 @@ object HomeScreen : Screen {
             LiteGrid(
                 items, onClick = { item ->
                     saveGridPosition()
-                    sheetExpanded = sheetState.currentValue == SheetValue.Expanded
+                    val currentSheetValue = sheetState.currentValue
+                    if (currentSheetValue != SheetValue.Hidden) savedSheetValue = currentSheetValue
                     loadResult(item.url, item.apiName, item.name)
                 },
                 modifier = Modifier.fillMaxWidth().height((LocalConfiguration.current.screenHeightDp * 0.8f).dp),

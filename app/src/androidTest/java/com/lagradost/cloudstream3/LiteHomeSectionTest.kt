@@ -8,8 +8,6 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.navigation.fragment.NavHostFragment
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.preference.PreferenceManager
-import com.lagradost.cloudstream3.ui.settings.Globals.updateTv
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -28,7 +26,17 @@ class LiteHomeSectionTest {
         override suspend fun load(url: String) = newMovieLoadResponse("Section fixture",url,TvType.Movie,"fixture")
     }
 
-    @Test fun backFromDetailsRestoresTheSameSectionAndScroll() {
+    @Test fun expandedSectionReturnsWithoutResizing() = verifySectionReturn(expanded = true)
+
+    @Test fun partiallyExpandedSectionReturnsWithoutResizing() = verifySectionReturn(expanded = false)
+
+    private data class SectionViewport(
+        val sheet: Rect,
+        val grid: Rect,
+        val cards: List<Pair<String, Rect>>,
+    )
+
+    private fun verifySectionReturn(expanded: Boolean) {
         val provider = Provider(lastPage = 5)
         com.lagradost.cloudstream3.tv.NexoTvTestEnvironment(provider, layout = 0).use { fixture ->
             val instrumentation = fixture.instrumentation
@@ -38,17 +46,18 @@ class LiteHomeSectionTest {
                 return LiteUiAutomation.nodes(automation.rootInActiveWindow).filter { it.isVisibleToUser }
             }
             val cardLabel = Regex("^Card [1-5]-[0-9]+$")
-            fun viewport(): Pair<Rect, List<Pair<String, Rect>>>? {
-                val visible = visibleNodes()
-                if (visible.none { it.paneTitle != null }) return null
-                val grid = visible.firstOrNull { it.isScrollable } ?: return null
-                val bounds = Rect().also(grid::getBoundsInScreen)
+            fun sectionPane() = visibleNodes().firstOrNull { it.paneTitle != null }
+            fun viewport(pane: AccessibilityNodeInfo? = sectionPane()): SectionViewport? {
+                if (pane == null) return null
+                val grid = LiteUiAutomation.nodes(pane).firstOrNull { it.isVisibleToUser && it.isScrollable }
+                    ?: return null
                 val cards = LiteUiAutomation.nodes(grid).filter { it.isVisibleToUser }.mapNotNull { node ->
                     val title = (node.contentDescription ?: node.text)?.toString() ?: return@mapNotNull null
                     if (!cardLabel.matches(title)) return@mapNotNull null
                     title to Rect().also(node::getBoundsInScreen)
                 }.distinctBy { it.first }.sortedWith(compareBy({ it.second.top }, { it.second.left }))
-                return (bounds to cards).takeIf { cards.isNotEmpty() }
+                if (cards.isEmpty()) return null
+                return SectionViewport(Rect().also(pane::getBoundsInScreen), Rect().also(grid::getBoundsInScreen), cards)
             }
             fun scrollUntil(condition: () -> Boolean) {
                 val deadline = SystemClock.elapsedRealtime() + 18_000
@@ -59,57 +68,89 @@ class LiteHomeSectionTest {
                 }
                 assertTrue("Could not scroll to the expected section content", condition())
             }
+            val expand = AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND
+            val collapse = AccessibilityNodeInfo.AccessibilityAction.ACTION_COLLAPSE
+            fun sheetHandle(pane: AccessibilityNodeInfo? = sectionPane()) =
+                LiteUiAutomation.nodes(pane).firstOrNull { it.isVisibleToUser && (expand in it.actionList || collapse in it.actionList) }
+
+            fun settleSheet(expanded: Boolean) {
+                val action = if (expanded) expand else collapse
+                val settledAction = if (expanded) collapse else expand
+                val deadline = SystemClock.uptimeMillis() + 8_000
+                var nextAttempt = SystemClock.uptimeMillis()
+                while (SystemClock.uptimeMillis() < deadline) {
+                    val pane = sectionPane()
+                    val handle = sheetHandle(pane)
+                    if (pane != null && handle != null && viewport(pane) != null) {
+                        if (settledAction in handle.actionList) return
+                        if (action in handle.actionList && SystemClock.uptimeMillis() >= nextAttempt) {
+                            handle.performAction(action.id)
+                            nextAttempt = SystemClock.uptimeMillis() + 700
+                        }
+                    }
+                    SystemClock.sleep(80)
+                }
+                fail("The section did not reach the requested height (expanded=$expanded, bounds=${viewport()?.sheet})")
+            }
+            fun assertSheetDidNotMove(before: SectionViewport, anchor: Pair<String, Rect>, round: Int) {
+                val deadline = SystemClock.uptimeMillis() + 5_000
+                val observed = linkedSetOf<Rect>()
+                var first: SectionViewport? = null
+                var measureUntil = deadline
+                while (SystemClock.uptimeMillis() < measureUntil) {
+                    viewport()?.let { sample ->
+                        if (first == null) {
+                            first = sample
+                            measureUntil = SystemClock.uptimeMillis() + 600
+                        }
+                        observed += sample.sheet
+                    }
+                    SystemClock.sleep(16)
+                }
+                val returned = checkNotNull(first) { "Return $round: the section did not reappear" }
+                assertEquals("Return $round: the sheet changed size during return", setOf(before.sheet), observed)
+                assertEquals("Return $round: the grid bounds changed", before.grid, returned.grid)
+                val firstCard = returned.cards.first()
+                assertEquals("Return $round: the grid restored a different card", anchor.first, firstCard.first)
+                assertEquals("Return $round: the grid restored a different scroll offset",
+                    anchor.second.top - before.grid.top, firstCard.second.top - returned.grid.top)
+            }
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                fun awaitDetails() = fixture.await(scenario, "The card did not open mobile Details") { activity ->
+                    val host = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment
+                    host.navController.currentDestination?.id == R.id.navigation_results_phone
+                }
                 scrollUntil { visibleNodes().any { it.text?.toString() == "Wide section" } }
                 LiteUiAutomation.clickLabel("Wide section")
-                val expand = AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND
-                val collapse = AccessibilityNodeInfo.AccessibilityAction.ACTION_COLLAPSE
-                visibleNodes().firstOrNull { expand in it.actionList }?.let { handle ->
-                    assertTrue(handle.performAction(expand.id))
-                    LiteUiAutomation.waitFor { visibleNodes().any { collapse in it.actionList } }
-                }
-                scrollUntil { viewport()?.second?.any { it.first.startsWith("Card 3-") } == true }
+                settleSheet(expanded = true)
+                scrollUntil { viewport()?.cards?.any { it.first.startsWith("Card 3-") } == true }
+                settleSheet(expanded)
                 repeat(2) { round ->
                     val before = checkNotNull(viewport())
-                    val anchor = before.second.first()
-                    val target = before.second.first { before.first.contains(it.second) }
-                    val offset = anchor.second.top - before.first.top
+                    val anchor = before.cards.first()
+                    val target = before.cards.first { before.grid.contains(it.second) }
                     val pagesBefore = provider.pages.groupingBy { it }.eachCount()
                     LiteUiAutomation.clickLabel(target.first)
-                    fixture.await(scenario, "The card did not open mobile Details") { activity ->
-                        val host = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment
-                        host.navController.currentDestination?.id == R.id.navigation_results_phone
-                    }
-                    if (round == 0) instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-                    else {
+                    awaitDetails()
+                    if (round == 1) {
                         scenario.recreate()
-                        var back = ""
-                        scenario.onActivity { back = it.getString(R.string.go_back) }
-                        LiteUiAutomation.clickLabel(back)
+                        awaitDetails()
                     }
-                    val deadline = SystemClock.elapsedRealtime() + 5_000
-                    var returned = viewport()
-                    while (SystemClock.elapsedRealtime() < deadline &&
-                        (returned?.first != before.first || returned.second.first().first != anchor.first)) {
-                        SystemClock.sleep(75)
-                        returned = viewport()
-                    }
-                    val message = "Return ${round + 1}: expected ${anchor.first} at ${before.first}, got " +
-                        "${returned?.second?.firstOrNull()} at ${returned?.first}"
-                    assertEquals(message, anchor.first, returned?.second?.firstOrNull()?.first)
-                    assertEquals(message, before.first, returned?.first)
-                    val after = checkNotNull(viewport())
-                    assertEquals("The grid returned at the wrong scroll offset", offset, after.second.first().second.top - after.first.top)
+                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    assertSheetDidNotMove(before, anchor, round + 1)
                     pagesBefore.forEach { (page, count) -> assertEquals("Page $page was fetched again", count, provider.pages.count { it == page }) }
                 }
-                scrollUntil { viewport()?.second?.any { it.first.startsWith("Card 5-") } == true }
-                repeat(2) {
-                    if (visibleNodes().any { it.paneTitle != null }) {
-                        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-                        instrumentation.waitForIdleSync()
-                    }
+                settleSheet(!expanded)
+                settleSheet(expanded = true)
+                scrollUntil { viewport()?.cards?.any { it.first.startsWith("Card 5-") } == true }
+                settleSheet(expanded = false)
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                LiteUiAutomation.waitFor { sectionPane() == null }
+                if (expanded) {
+                    scrollUntil { visibleNodes().any { it.text?.toString() == "Wide section" } }
+                    LiteUiAutomation.clickLabel("Wide section")
+                    LiteUiAutomation.waitFor { sheetHandle()?.actionList?.contains(expand) == true }
                 }
-                LiteUiAutomation.waitFor { visibleNodes().none { it.paneTitle != null } }
             }
         }
     }
