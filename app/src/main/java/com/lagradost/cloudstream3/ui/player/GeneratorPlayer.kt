@@ -312,15 +312,10 @@ class GeneratorPlayer : FullScreenPlayer() {
                             },
                         ).also { nextEpisodeCard = it }
                         val opening = !card.isVisible
-                        val replaceFocusedShortcut = opening && playerBinding?.let {
-                            it.playerGoForward.hasFocus() || (chapterOffersNextEpisode && it.skipChapterButton.hasFocus())
-                        } == true
+                        val replaceFocusedShortcut = opening && playerBinding?.playerGoForward?.hasFocus() == true
                         card.show(next, video.response?.posterUrl, prompt.secondsRemaining,
                             takeFocus = tv && (!isShowing || replaceFocusedShortcut))
-                        if (opening) {
-                            updateNextEpisodeShortcut()
-                            if (chapterOffersNextEpisode) hideChapterShortcutImmediately()
-                        }
+                        if (opening) updateNextEpisodeShortcut()
                     } else hideNextEpisodeCard()
                 } else resetNextEpisodeTiming()
                 delay(250)
@@ -2436,7 +2431,6 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     var skipAnimator: ValueAnimator? = null
     var skipIndex = 0
-    private var chapterOffersNextEpisode = false
 
     private fun hideChapterShortcutImmediately() {
         val button = playerBinding?.skipChapterButton ?: return
@@ -2505,8 +2499,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun onTimestamp(timestamp: VideoSkipStamp?) {
         if (timestamp != null) {
-            chapterOffersNextEpisode = timestamp.skipToNextEpisode
-            if (chapterOffersNextEpisode && nextEpisodeCard?.isVisible == true) {
+            if (timestamp.skipToNextEpisode && isLitePlayback()) {
                 hideChapterShortcutImmediately()
                 return
             }

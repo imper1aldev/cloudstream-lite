@@ -168,7 +168,7 @@ class NexoNextEpisodePlayerTest {
         assertEquals(listOf("ep1", "ep2"), provider.extracted.toList())
     }
 
-    @Test fun visibleCardReplacesBothNextEpisodeShortcuts() = fixture(false) { session, _, _ ->
+    @Test fun floatingNextStaysHiddenBeforeDuringAndAfterTheCard() = fixture(false) { session, _, _ ->
         val shortcut = if (session.layout == 1) R.id.player_go_forward else R.id.player_skip_episode
         val timedNext = VideoSkipStamp(SkipStamp(SkipType.Credits, 41_000, 60_000, reportedEnd = true), true, "fixture")
         session.seekWithCredits()
@@ -181,7 +181,7 @@ class NexoNextEpisodePlayerTest {
             val oldNext = activity.findViewById<View>(shortcut)
             assertTrue("The manual shortcut must be available before the card", oldNext.isShown)
             session.fragment.onTimestamp(timedNext)
-            assertTrue(activity.findViewById<View>(R.id.skip_chapter_button).isShown)
+            assertFalse("The floating shortcut preceded the card", activity.findViewById<View>(R.id.skip_chapter_button).isShown)
             if (session.layout == 1) assertTrue(oldNext.requestFocus())
         }
         session.await("The card did not appear") { activity, _ -> activity.findViewById<View>(R.id.next_episode_play)?.isShown == true }
@@ -202,11 +202,23 @@ class NexoNextEpisodePlayerTest {
             activity.findViewById<View>(R.id.next_episode_dismiss).performClick()
             assertFalse(activity.findViewById<View>(R.id.next_episode_play).isShown)
             assertTrue("Dismissing the card did not restore the manual shortcut", oldNext.isShown)
+            session.fragment.onTimestamp(timedNext)
+            assertFalse("The floating shortcut returned after dismissing the card", chapter.isShown)
         }
     }
 
-    @Test fun aMissingCreditMarkerFallsBackToAutomaticAdvanceAtTheEnd() = fixture(true) { session, _, _ ->
-        session.scenario.onActivity { checkNotNull(session.fragment.playerView?.player).seekTo(58_000) }
+    @Test fun aMismatchedCreditMarkerFallsBackToAutomaticAdvanceAtTheEnd() = fixture(true) { session, _, _ ->
+        session.scenario.onActivity { activity ->
+            val mismatched = VideoSkipStamp(SkipStamp(SkipType.Credits, 41_000, 50_000, reportedEnd = true), true, "fixture")
+            session.model.modifyState { set(listOf(mismatched)) }
+            session.fragment.onTimestamp(mismatched)
+            assertFalse("Mismatched credits resurrected the floating shortcut", activity.findViewById<View>(R.id.skip_chapter_button).isShown)
+            checkNotNull(session.fragment.playerView?.player).seekTo(54_500)
+        }
+        session.await("Playback did not finish the current episode before advancing") { activity, player ->
+            player?.currentMediaItem?.localConfiguration?.uri?.path == "/ep1" && player.currentPosition >= 58_000 &&
+                activity.findViewById<View>(R.id.next_episode_play)?.isShown != true
+        }
         session.await("The normal end-of-episode advance stopped working") { _, player ->
             player?.isPlaying == true && player.currentMediaItem?.localConfiguration?.uri?.path == "/ep2"
         }
