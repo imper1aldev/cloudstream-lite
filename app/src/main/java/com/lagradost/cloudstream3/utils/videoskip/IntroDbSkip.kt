@@ -51,7 +51,8 @@ class IntroDbSkip : SkipAPI() {
                 SkipStamp(
                     type = SkipType.Ending,
                     startMs = start,
-                    endMs = end
+                    endMs = end,
+                    reportedEnd = true,
                 )
             }
         )

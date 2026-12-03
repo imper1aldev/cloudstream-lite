@@ -1,4 +1,7 @@
 <resources>
     <string name="lite_search_catalog">Search titles</string>
+    <string name="nexo_clear_query">Clear search field</string>
+    <string name="nexo_remove_search">Remove search %1$s</string>
+    <string name="nexo_clear_search_history_message">Delete all recent searches for this profile?</string>
     <item type="id" name="lite_search_compose" />
 </resources>

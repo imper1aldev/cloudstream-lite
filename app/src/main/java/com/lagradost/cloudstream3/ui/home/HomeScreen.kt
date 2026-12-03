@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -19,9 +20,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -54,10 +58,13 @@ import com.lagradost.cloudstream3.ui.lite.openLiteSearch
 import com.lagradost.cloudstream3.ui.lite.LiteGrid
 import com.lagradost.cloudstream3.ui.lite.liteState
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.appcompat.app.AlertDialog
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.plugins.ensureAllowedProvider
 import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
@@ -99,8 +106,10 @@ object HomeScreen : Screen {
         val composeView = LocalView.current
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
-        var providerReady by remember { mutableStateOf<Boolean?>(null) }
-        var section by remember { mutableStateOf<String?>(null) }
+        var providerReady by remember {
+            mutableStateOf(true.takeIf { (viewModel.page.value as? Resource.Success)?.value?.isNotEmpty() == true })
+        }
+        var section by rememberSaveable { mutableStateOf<String?>(null) }
         var favorites by remember { mutableStateOf(DataStoreHelper.getAllFavorites()) }
         DisposableEffect(Unit) {
             val observer: (Boolean) -> Unit = { favorites = DataStoreHelper.getAllFavorites() }
@@ -218,15 +227,81 @@ object HomeScreen : Screen {
             },
         )
         section?.let { name ->
-            val row = (page as? Resource.Success)?.value?.get(name)
-            ModalBottomSheet(onDismissRequest = { section = null }, containerColor = LiteColors.background,
-                sheetMaxWidth = androidx.compose.ui.unit.Dp.Unspecified) {
-                Text(name, style = LiteType.rowTitle, modifier = Modifier.padding(LiteSpacing.screenPadding))
-                LiteGrid(row?.list?.list.orEmpty(), onClick = { loadResult(it.url, it.apiName, it.name) },
-                    modifier = Modifier.fillMaxWidth().height((LocalConfiguration.current.screenHeightDp * 0.8f).dp),
-                    hasNext = row?.hasNext == true, loading = row?.loading == true, error = row?.error == true,
-                    pageKey = row?.currentPage ?: 0, onLoadMore = { viewModel.expand(name) })
+            val loadedRows = (page as? Resource.Success)?.value
+            val row = loadedRows?.get(name)
+            key(name) {
+                if (loadedRows != null && row?.list?.list.isNullOrEmpty()) {
+                    LaunchedEffect(name) { section = null }
+                }
+                SectionSheet(name, row, onDismiss = { section = null }, onLoadMore = { viewModel.expand(name) })
             }
+        }
+    }
+
+    @Composable
+    private fun SectionSheet(
+        name: String,
+        row: HomeViewModel.ExpandableHomepageList?,
+        onDismiss: () -> Unit,
+        onLoadMore: () -> Unit,
+    ) {
+        var anchorUrl by rememberSaveable { mutableStateOf<String?>(null) }
+        var anchorIndex by rememberSaveable { mutableStateOf(0) }
+        var anchorOffset by rememberSaveable { mutableStateOf(0) }
+        var sheetExpanded by rememberSaveable { mutableStateOf(false) }
+        if (row == null || row.list.list.isEmpty()) return
+        val items = row.list.list
+        val gridState = remember {
+            val matchingIndex = items.indexOfFirst { it.url == anchorUrl }
+            val initialIndex = if (matchingIndex >= 0) matchingIndex else anchorIndex.coerceIn(items.indices)
+            LazyGridState(initialIndex, anchorOffset)
+        }
+        val sheetState = rememberModalBottomSheetState()
+        val restoreExpanded = remember { sheetExpanded }
+
+        fun saveGridPosition() {
+            val index = gridState.firstVisibleItemIndex
+            val visible = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+            val url = visible.key as? String ?: return
+            anchorUrl = url
+            anchorIndex = index
+            anchorOffset = gridState.firstVisibleItemScrollOffset
+        }
+
+        LaunchedEffect(gridState) {
+            snapshotFlow { gridState.layoutInfo }.collect { saveGridPosition() }
+        }
+        LaunchedEffect(sheetState) {
+            if (restoreExpanded) {
+                // Material3 opens a new modal at its partial anchor when it has one.
+                snapshotFlow {
+                    sheetState.hasExpandedState && sheetState.isVisible && !sheetState.isAnimationRunning &&
+                        (!sheetState.hasPartiallyExpandedState || sheetState.currentValue == SheetValue.PartiallyExpanded)
+                }.first { it }
+                sheetState.expand()
+            }
+            snapshotFlow { sheetState.currentValue }.collect {
+                if (it != SheetValue.Hidden) sheetExpanded = it == SheetValue.Expanded
+            }
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            containerColor = LiteColors.background,
+            sheetState = sheetState,
+            sheetMaxWidth = Dp.Unspecified,
+        ) {
+            Text(name, style = LiteType.rowTitle, modifier = Modifier.padding(LiteSpacing.screenPadding))
+            LiteGrid(
+                items, onClick = { item ->
+                    saveGridPosition()
+                    sheetExpanded = sheetState.currentValue == SheetValue.Expanded
+                    loadResult(item.url, item.apiName, item.name)
+                },
+                modifier = Modifier.fillMaxWidth().height((LocalConfiguration.current.screenHeightDp * 0.8f).dp),
+                hasNext = row.hasNext, loading = row.loading, error = row.error,
+                pageKey = row.currentPage, onLoadMore = onLoadMore, state = gridState,
+            )
         }
     }
 

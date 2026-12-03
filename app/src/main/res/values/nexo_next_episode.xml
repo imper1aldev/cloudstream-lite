@@ -1,0 +1,9 @@
+<resources>
+    <string name="nexo_next_episode_number">Episode %1$d</string>
+    <string name="nexo_next_episode_play">Next</string>
+    <string name="nexo_next_episode_keep_watching">Keep watching</string>
+    <plurals name="nexo_next_episode_seconds">
+        <item quantity="one">Starts in %1$d second</item>
+        <item quantity="other">Starts in %1$d seconds</item>
+    </plurals>
+</resources>
