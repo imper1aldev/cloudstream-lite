@@ -13,6 +13,7 @@ import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity.activity
 import com.lagradost.cloudstream3.HomePageList
+import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainActivity
@@ -24,6 +25,7 @@ import com.lagradost.cloudstream3.mvvm.debugWarning
 import com.lagradost.cloudstream3.mvvm.launchSafe
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.APIRepository.Companion.noneApi
 import com.lagradost.cloudstream3.ui.APIRepository.Companion.randomApi
@@ -33,6 +35,8 @@ import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_FOCUSED
 import com.lagradost.cloudstream3.ui.search.SearchClickCallback
 import com.lagradost.cloudstream3.ui.search.SearchHelper
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
+import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
+import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.AppContextUtils.addProgramsToContinueWatching
 import com.lagradost.cloudstream3.utils.AppContextUtils.filterHomePageListByFilmQuality
@@ -57,6 +61,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import java.util.EnumSet
 import java.util.concurrent.CopyOnWriteArrayList
+
+internal enum class NexoHomeSectionState { Loading, Ready, Empty, Failed }
+internal data class NexoHomeSection(val name: String, val state: NexoHomeSectionState)
+internal data class NexoHomeCatalog(val sections: List<NexoHomeSection>)
 
 class HomeViewModel : ViewModel() {
     companion object {
@@ -151,17 +159,23 @@ class HomeViewModel : ViewModel() {
 
     val resumeWatching: LiveData<List<SearchResponse>> = _resumeWatching
     val preview: LiveData<Resource<Pair<Boolean, List<LoadResponse>>>> = _preview
+    private var resumeWatchingJob: Job? = null
+    private var resumeProfile = DataStoreHelper.selectedKeyIndex
 
-    private fun loadResumeWatching() = viewModelScope.launchSafe {
-        val resumeWatchingResult = getResumeWatching()
-        if (isLayout(TV) && resumeWatchingResult != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ioSafe {
-                // this WILL crash on non tvs, so keep this inside a try catch
-                activity?.addProgramsToContinueWatching(resumeWatchingResult)
-            }
+    private fun loadResumeWatching() {
+        resumeWatchingJob?.cancel()
+        val profile = DataStoreHelper.selectedKeyIndex
+        if (resumeProfile != profile) {
+            resumeProfile = profile
+            _resumeWatching.postValue(emptyList())
         }
-        resumeWatchingResult?.let {
-            _resumeWatching.postValue(it)
+        resumeWatchingJob = viewModelScope.launchSafe {
+            val result = getResumeWatching().orEmpty()
+            if (profile != DataStoreHelper.selectedKeyIndex) return@launchSafe
+            _resumeWatching.value = result
+            if (isLayout(TV) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ioSafe { if (profile == DataStoreHelper.selectedKeyIndex) activity?.addProgramsToContinueWatching(result) }
+            }
         }
     }
 
@@ -213,10 +227,18 @@ class HomeViewModel : ViewModel() {
     private var onGoingLoad: Job? = null
     private var isCurrentlyLoadingName: String? = null
     private fun loadAndCancel(api: MainAPI) {
-        //println("loaded ${api.name}")
         onGoingLoad?.cancel()
+        addJob?.cancel()
+        addJob = null
+        val repository = APIRepository(api)
+        repo = repository
         isCurrentlyLoadingName = api.name
-        onGoingLoad = load(api)
+        onGoingLoad = if (api.name == ALLOWED_PLUGIN_API_NAME && isLayout(PHONE or TV or EMULATOR)) {
+            viewModelScope.launchSafe { loadNexoCatalog(repository) }
+        } else {
+            _nexoCatalog.value = null
+            load(repository)
+        }
     }
 
     data class ExpandableHomepageList(
@@ -231,6 +253,95 @@ class HomeViewModel : ViewModel() {
     private val _page =
         MutableLiveData<Resource<Map<String, ExpandableHomepageList>>>(Resource.Loading())
     val page: LiveData<Resource<Map<String, ExpandableHomepageList>>> = _page
+    private val _nexoCatalog = MutableLiveData<NexoHomeCatalog?>()
+    internal val nexoCatalog: LiveData<NexoHomeCatalog?> = _nexoCatalog
+    private val nexoSections = linkedMapOf<String, NexoHomeSectionState>()
+    private var nexoHero: SearchResponse? = null
+
+    private suspend fun loadNexoCatalog(repository: APIRepository) {
+        expandable.clear()
+        nexoSections.clear()
+        nexoHero = null
+        previewResponses.clear()
+        previewResponsesAdded.clear()
+        currentShuffledList = emptyList()
+        repository.mainPage.forEach { nexoSections[it.name] = NexoHomeSectionState.Loading }
+        _apiName.value = repository.name
+        _randomItems.value = emptyList()
+        _preview.value = Resource.Loading()
+        _page.value = Resource.Loading()
+        publishNexoCatalog()
+        try {
+            repository.initialHomeSections().collect { (index, response) -> applyNexoSection(repository, index, response) }
+            addJob?.join()
+            if (repo === repository) seedNexoCarousel(repository)
+        } finally {
+            if (repo === repository) isCurrentlyLoadingName = null
+        }
+    }
+
+    internal fun retryNexoHomeSection(name: String) = viewModelScope.launchSafe {
+        val repository = repo ?: return@launchSafe
+        val index = repository.mainPage.indexOfFirst { it.name == name }
+        if (index < 0 || nexoSections[name] != NexoHomeSectionState.Failed) return@launchSafe
+        nexoSections[name] = NexoHomeSectionState.Loading
+        publishNexoCatalog()
+        repository.initialHomeSections(listOf(index)).collect { (key, response) -> applyNexoSection(repository, key, response) }
+        addJob?.join()
+        if (repo === repository && nexoSections.none { it.value == NexoHomeSectionState.Loading }) seedNexoCarousel(repository)
+    }
+
+    private fun applyNexoSection(repository: APIRepository, index: Int, response: Resource<HomePageResponse?>) {
+        if (repo !== repository) return
+        val name = repository.mainPage[index].name
+        if (nexoSections[name] != NexoHomeSectionState.Loading) return
+        val data = (response as? Resource.Success)?.value
+        val row = data?.items?.firstOrNull { it.name == name } ?: data?.items?.singleOrNull()?.copy(name = name)
+        val filtered = row?.let { context?.filterHomePageListByFilmQuality(it) ?: it }
+        nexoSections[name] = when {
+            response is Resource.Failure -> NexoHomeSectionState.Failed
+            filtered == null || filtered.list.isEmpty() -> NexoHomeSectionState.Empty
+            else -> {
+                expandable[name] = ExpandableHomepageList(filtered.copy(list = CopyOnWriteArrayList(filtered.list)), 1, data?.hasNext == true)
+                NexoHomeSectionState.Ready
+            }
+        }
+        if (nexoHero == null && filtered != null && filtered.list.isNotEmpty()) {
+            nexoHero = selectHeroCandidate(listOf(filtered.list), resumeWatching.value.orEmpty().mapTo(mutableSetOf()) { it.url })
+        }
+        publishNexoCatalog()
+        if (nexoHero != null && previewResponsesAdded.isEmpty()) loadNexoPreview(repository, 1)
+    }
+
+    private fun publishNexoCatalog() {
+        if (expandable.isNotEmpty() || nexoSections.none { it.value == NexoHomeSectionState.Loading }) publishPage(nexo = true)
+        _nexoCatalog.value = NexoHomeCatalog(nexoSections.map { (name, state) -> NexoHomeSection(name, state) })
+    }
+
+    private fun seedNexoCarousel(repository: APIRepository) {
+        currentShuffledList = nexoSections.keys.flatMap { expandable[it]?.list?.list.orEmpty() }.distinctBy { it.url }.shuffled()
+        _randomItems.value = currentShuffledList
+        loadNexoPreview(repository, (3 - previewResponses.size).coerceAtLeast(1))
+    }
+
+    private fun loadNexoPreview(repository: APIRepository, limit: Int) {
+        if (addJob?.isActive == true) return
+        val available = (listOfNotNull(nexoHero) + currentShuffledList).distinctBy { it.url }
+        val batch = available.filterNot { it.url in previewResponsesAdded }.take(limit)
+        if (batch.isEmpty()) {
+            if (_preview.value is Resource.Loading) _preview.value = Resource.Success(false to emptyList())
+            return
+        }
+        addJob = viewModelScope.launchSafe {
+            previewResponsesAdded.addAll(batch.map { it.url })
+            val loaded = batch.amap { repository.load(it.url) }.mapNotNull { (it as? Resource.Success)?.value }
+            if (repo !== repository) return@launchSafe
+            previewResponses.addAll(loaded)
+            val hasMore = currentShuffledList.any { it.url !in previewResponsesAdded }
+            addJob = null
+            _preview.value = Resource.Success(hasMore to previewResponses.toList())
+        }
+    }
 
     val lock: MutableSet<String> = mutableSetOf()
 
@@ -246,6 +357,7 @@ class HomeViewModel : ViewModel() {
         try {
         generation?.apply {
             waitForHomeDelay()
+            if (repo !== generation) return null
 
             expandable[name]?.let { current ->
                 debugAssert({ !current.hasNext }) {
@@ -288,10 +400,12 @@ class HomeViewModel : ViewModel() {
         return expandable[name]
     }
 
-    private fun publishPage() {
-        _page.postValue(Resource.Success(expandable.mapValues { (_, row) ->
-            row.copy(list = row.list.copy(list = row.list.list.toList()))
-        }))
+    private fun publishPage(nexo: Boolean = _nexoCatalog.value != null) {
+        val keys = if (nexo) nexoSections.keys else expandable.keys
+        val snapshot = Resource.Success(keys.mapNotNull { name ->
+            expandable[name]?.let { row -> name to row.copy(list = row.list.copy(list = row.list.list.toList())) }
+        }.toMap())
+        if (nexo) _page.value = snapshot else _page.postValue(snapshot)
     }
 
     // this is soo over engineered, but idk how I can make it clean without making the main api harder to use :pensive:
@@ -328,23 +442,21 @@ class HomeViewModel : ViewModel() {
 
     private var addJob: Job? = null
     fun loadMoreHomeScrollResponses() {
+        if (_nexoCatalog.value != null) {
+            repo?.let { loadNexoPreview(it, 1) }
+            return
+        }
         addJob = ioSafe {
             updatePreviewResponses(previewResponses, previewResponsesAdded, currentShuffledList, 1)
             _preview.postValue(Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to previewResponses))
         }
     }
 
-    private fun load(api: MainAPI): Job = ioSafe {
-        repo = //if (api != null) {
-            APIRepository(api)
-        //} else {
-        //    autoloadRepo()
-        //}
-
-        _apiName.postValue(repo?.name)
+    private fun load(repository: APIRepository): Job = ioSafe {
+        _apiName.postValue(repository.name)
         _randomItems.postValue(listOf())
 
-        if (repo?.hasMainPage != true) {
+        if (!repository.hasMainPage) {
             _page.postValue(Resource.Success(emptyMap()))
             _preview.postValue(Resource.Failure(false, "No homepage"))
             return@ioSafe
@@ -353,10 +465,7 @@ class HomeViewModel : ViewModel() {
 
         _page.postValue(Resource.Loading())
         _preview.postValue(Resource.Loading())
-        // cancel the current preview expand as that is no longer relevant
-        addJob?.cancel()
-
-        when (val data = repo?.getMainPage(1, null)) {
+        when (val data = repository.getMainPage(1, null)) {
             is Resource.Success -> {
                 try {
                     expandable.clear()
@@ -426,9 +535,9 @@ class HomeViewModel : ViewModel() {
 
             is Resource.Failure -> {
                 @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-                _page.postValue(data!!)
+                _page.postValue(data)
                 @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-                _preview.postValue(data!!)
+                _preview.postValue(data)
             }
 
             else -> Unit
@@ -469,9 +578,10 @@ class HomeViewModel : ViewModel() {
     }
 
     private fun reloadAccount(unused: Boolean = false) {
-        _currentAccount.postValue(
-            getCurrentAccount()
-        )
+        viewModelScope.launchSafe {
+            _currentAccount.value = getCurrentAccount()
+            if (resumeProfile != DataStoreHelper.selectedKeyIndex) reloadStored()
+        }
     }
 
     init {
@@ -519,6 +629,7 @@ class HomeViewModel : ViewModel() {
     }
 
     fun heroCandidate(): SearchResponse? {
+        if (_nexoCatalog.value != null) return nexoHero
         val currentPage = page.value
         if (currentPage !is Resource.Success) return null
         val resumeUrls: Set<String> =
@@ -537,7 +648,7 @@ class HomeViewModel : ViewModel() {
         forceReload: Boolean = true,
         fromUI: Boolean = false
     ) =
-        ioSafe {
+        viewModelScope.launchSafe {
             Log.i("HomeViewModel", "loadAndCancel preferred=$preferredApiName forceReload=$forceReload")
             //println("trying to load $preferredApiName")
             // Since plugins are loaded in stages this function can get called multiple times.
@@ -548,7 +659,7 @@ class HomeViewModel : ViewModel() {
             // if we don't need to reload and we have a valid homepage or currently loading the same thing then return
             val currentLoading = isCurrentlyLoadingName
             if (!forceReload && (currentPage is Resource.Success && currentPage.value.isNotEmpty() || (currentLoading != null && currentLoading == preferredApiName))) {
-                return@ioSafe
+                return@launchSafe
             }
 
             val api = getApiFromNameNull(preferredApiName)

@@ -5,6 +5,59 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LitePlaybackDecisionTest {
+    @Test fun finalUpgradeUsesExistingRankingWithinTheActiveAudio() {
+        val current = LiteCandidate("current", parseLiteLinkName("[A][CAST] Voe"), 720)
+        val sameAudio = current.copy(id = "same", quality = 1080)
+        val otherAudio = LiteCandidate("lat", parseLiteLinkName("[A][LAT] Voe"), 2160)
+        val failed = sameAudio.copy(id = "failed", quality = 2160, failed = true)
+        assertEquals("same", chooseLiteUpgrade(listOf(current, otherAudio, sameAudio, failed), current.id))
+        assertNull(chooseLiteUpgrade(listOf(current, otherAudio), current.id))
+    }
+
+    @Test fun finalUpgradeRequiresAnObjectiveImprovementAndKnownAudio() {
+        val current = LiteCandidate("current", parseLiteLinkName("[A][LAT] Zulu"), 1080, startupMs = 500)
+        val faster = current.copy(id = "faster", startupMs = 100)
+        val unmeasured = current.copy(id = "unmeasured", info = parseLiteLinkName("[A][LAT] Alpha"), startupMs = null)
+        assertEquals("faster", chooseLiteUpgrade(listOf(current, faster), current.id))
+        assertNull(chooseLiteUpgrade(listOf(current, faster, unmeasured), current.id))
+        val unknown = current.copy(info = parseLiteLinkName("[A][UNK] Zulu"))
+        assertNull(chooseLiteUpgrade(listOf(unknown, unknown.copy(id = "high", quality = 2160)), unknown.id))
+    }
+
+    @Test fun fallbackStartsAtTwoSecondsEvenWhileSourcesContinue() {
+        val timing = LiteAudioTiming()
+        assertNull(timing.startDeadline(100, hasFallback = false))
+        assertEquals(3_000L, timing.startDeadline(1_000, hasFallback = true))
+        assertEquals(3_000L, timing.startDeadline(2_900, hasFallback = true))
+        val cast = LiteCandidate("cast", parseLiteLinkName("[A][CAST] Voe"), 1080)
+        assertEquals("cast", chooseLiteStart(listOf(cast), false, false, fallbackAllowed = true))
+    }
+
+    @Test fun onlyTimelyLatPreparationExtendsTheOriginalDeadline() {
+        val timing = LiteAudioTiming()
+        timing.startDeadline(1_000, hasFallback = true)
+        assertEquals(6_000L, timing.startDeadline(2_500, hasFallback = true, preparingLatSince = 2_400))
+        assertEquals(3_000L, timing.startDeadline(3_400, hasFallback = true, preparingLatSince = 3_100))
+        assertEquals(3_000L, timing.startDeadline(3_450, hasFallback = true))
+        val korean = LiteCandidate("ko", parseLiteLinkName("[A][KOR] Voe"), 1080)
+        val lat = LiteCandidate("lat", parseLiteLinkName("[A][LAT] Voe"), 720)
+        assertNull(chooseLiteStart(listOf(korean, lat), false, false, preparingLatId = "lat"))
+        assertEquals("ko", chooseLiteStart(listOf(korean, lat), false, false,
+            fallbackAllowed = true, preparingLatId = "lat"))
+        assertEquals("lat", chooseLiteStart(listOf(korean, lat), true, false, preparingLatId = "lat"))
+    }
+
+    @Test fun lateSwitchWindowBeginsAtFirstFrameAndCannotBeReused() {
+        val timing = LiteAudioTiming()
+        assertFalse(timing.canSwitch(1_000))
+        timing.firstFrame(2_000)
+        timing.firstFrame(4_000)
+        assertTrue(timing.canSwitch(6_999))
+        assertFalse(timing.canSwitch(7_000))
+        timing.closeSwitch()
+        assertFalse(timing.canSwitch(3_000))
+    }
+
     @Test fun waitsForLatAndFallsBackOnlyAtCompletion() {
         val cast = LiteCandidate("cast", parseLiteLinkName("[A][CAST] Voe"), 1080)
         val lat = LiteCandidate("lat", parseLiteLinkName("[A][LAT] Voe"), 720)

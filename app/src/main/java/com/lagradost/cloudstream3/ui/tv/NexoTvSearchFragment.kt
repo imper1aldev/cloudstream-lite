@@ -27,7 +27,6 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.databinding.NexoTvSearchBinding
 import com.lagradost.cloudstream3.mvvm.Resource
-import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
 import com.lagradost.cloudstream3.ui.GrdLayoutManager
 import com.lagradost.cloudstream3.ui.search.SearchViewModel
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
@@ -95,17 +94,22 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
             doAfterTextChanged { text ->
                 val changed = text?.toString().orEmpty()
                 if (changed == query) return@doAfterTextChanged // Native view restoration can re-emit identical text.
+                val changedSearch = changed.trim() != query.trim()
                 query = changed
+                if (!changedSearch) {
+                    updateHistoryVisibility(ui)
+                    return@doAfterTextChanged
+                }
                 returning = false; focusResults = false; anchor = null; scroll = null
                 debounce?.cancel()
                 model.clearSearch() // Invalidate an old generation immediately, including during debounce.
                 render()
-                if (query.trim().length >= 2) debounce = viewLifecycleOwner.lifecycleScope.launch { delay(500); search() }
+                if (query.trim().length >= 2) schedulePreview()
                 else model.updateHistory()
             }
             setOnEditorActionListener { _, action, event ->
                 if (action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_DONE || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
-                    if (event == null || event.action == KeyEvent.ACTION_UP) { hideKeyboard(); focusResults = true; debounce?.cancel(); search() }
+                    if (event == null || event.action == KeyEvent.ACTION_UP) confirmSearch()
                     true
                 } else false
             }
@@ -123,10 +127,7 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
             open = open@{ item ->
                 if (historyAccount != currentAccount) return@open
                 ui.nexoTvSearchInput.setText(item.searchText)
-                debounce?.cancel()
-                focusResults = true
-                hideKeyboard()
-                search()
+                confirmSearch(item.key)
             },
             remove = remove@{ item, position ->
                 val account = historyAccount?.takeIf { it == currentAccount } ?: return@remove
@@ -143,7 +144,7 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
             if (model.moreError.value == true && model.lastQuery == query.trim()) {
                 anchor?.let { saved -> val index = resolveTvFocusIndex(adapter.currentList.map { it.tvItemKey }, saved); index?.let { ui.nexoTvSearchGrid.findViewHolderForAdapterPosition(it)?.itemView?.requestFocus() } }
                 model.loadMore()
-            } else search()
+            } else model.previewNexoSearch(query)
         }
         model.searchResponse.observe(viewLifecycleOwner) { render() }
         model.moreLoading.observe(viewLifecycleOwner) { renderStatus() }
@@ -174,18 +175,29 @@ class NexoTvSearchFragment : Fragment(R.layout.nexo_tv_search) {
             }
         })
         model.updateHistory()
-        if (query.trim().length >= 2 && (query.trim() != model.lastQuery || model.searchResponse.value == null)) {
-            debounce = viewLifecycleOwner.lifecycleScope.launch { delay(500); search() }
+        if (query.trim().length >= 2 && query.trim() != model.lastQuery) {
+            schedulePreview()
         }
         val requestIme = arguments?.getBoolean("lite_focus_search") == true
         arguments?.remove("lite_focus_search")
         ui.root.post { if (binding === ui) { if (returning) restoreFocus() else ui.nexoTvSearchInput.requestFocus(); if (requestIme) showKeyboard() } }
         render()
     }
-    private fun search() {
+    private fun schedulePreview() {
+        val text = query.trim()
+        debounce = viewLifecycleOwner.lifecycleScope.launch {
+            delay(500)
+            if (text == query.trim() && text != model.lastQuery) model.previewNexoSearch(text)
+        }
+    }
+
+    private fun confirmSearch(historyKey: String? = null) {
         if (query.trim().length < 2) return
-        model.reloadRepos()
-        model.searchAndCancel(query.trim(), setOf(ALLOWED_PLUGIN_API_NAME), ignoreSettings = true)
+        hideKeyboard()
+        focusResults = true
+        debounce?.cancel()
+        model.confirmNexoSearch(query, historyKey)
+        if (binding?.nexoTvSearchGrid?.isShown == true) restoreFocus()
     }
 
     private fun confirmClearHistory() {

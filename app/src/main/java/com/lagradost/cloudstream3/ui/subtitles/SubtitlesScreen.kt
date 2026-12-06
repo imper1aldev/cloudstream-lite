@@ -177,7 +177,7 @@ object SubtitlesScreen : SearchableSettings {
         val androidStore = AndroidPreferenceStore(LocalContext.current)
 
         val subtitlesFilterSubLang = androidStore.getBoolean("filter_sub_lang_key", false)
-        val autoSelectSubtitles = dataStore.getString(SUBTITLE_AUTO_SELECT_KEY, "en")
+        val autoSelectSubtitles = LocalContext.current.subtitleSelectionPreference()
         val downloadSubsLanguage =
             dataStore.getObjectFromString(SUBTITLE_DOWNLOAD_KEY, setOf("en"), serializer = { obj ->
                 obj.toList().toJsonLiteral()
@@ -411,7 +411,8 @@ object SubtitlesScreen : SearchableSettings {
                         title = stringResource(R.string.subs_auto_select_language),
                         preference = autoSelectSubtitles,
                         entries = mapOf(
-                            "None" to stringResource(R.string.none)
+                            SUBTITLE_SELECTION_AUTO to stringResource(R.string.automatic),
+                            SUBTITLE_SELECTION_NONE to stringResource(R.string.none),
                         ) + sortedLanguages,
                     ),
                     Preference.PreferenceItem.MultiSelectListPreference(

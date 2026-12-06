@@ -141,12 +141,14 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.txt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 /** This starts at 1 */
@@ -196,6 +198,7 @@ data class ResultData(
     val nextAiringEpisode: UiText?,
     val plotHeaderText: UiText,
     val posterHeaders: Map<String, String>? = null,
+    val hasEpisodeList: Boolean = false,
 )
 
 data class CheckDuplicateData(
@@ -296,6 +299,7 @@ fun LoadResponse.toResultData(repo: APIRepository): ResultData {
         url = url,
         tags = tags ?: emptyList(),
         comingSoon = comingSoon,
+        hasEpisodeList = this is EpisodeResponse && !isMovie(),
         actors = if (hasActorImages) actors else null,
         actorsText = if (hasActorImages || actors.isNullOrEmpty()) null else txt(
             R.string.cast_format,
@@ -2441,7 +2445,7 @@ class ResultViewModel2 : ViewModel() {
         return ResumeWatchingStatus(progress = progress, isMovie = isMovie, result = episode)
     }
 
-    private fun loadTrailers(loadResponse: LoadResponse) = ioSafe {
+    private fun loadTrailers(loadResponse: LoadResponse) = viewModelScope.launchSafe(Dispatchers.IO) {
         _trailers.postValue(
             getTrailers(
                 loadResponse,
@@ -2513,9 +2517,9 @@ class ResultViewModel2 : ViewModel() {
 
     fun hasLoaded() = currentResponse != null
 
-    private fun handleAutoStart(activity: Activity?, autostart: AutoResume?) =
-        viewModelScope.launchSafe {
-            if (autostart == null || activity == null) return@launchSafe
+    private suspend fun handleAutoStart(activity: Activity?, autostart: AutoResume?) =
+        withContext(Dispatchers.Main.immediate) {
+            if (autostart == null || activity == null) return@withContext
 
             when (autostart.startAction) {
                 START_ACTION_RESUME_LATEST -> {
@@ -2541,7 +2545,7 @@ class ResultViewModel2 : ViewModel() {
                                 currentEpisodes[currentIndex]?.firstOrNull { it.episode == ep && it.season == autostart.episode }
                                     ?: all.firstOrNull { it.episode == ep && it.season == autostart.episode }
                             }
-                            ?: return@launchSafe
+                            ?: return@withContext
                     handleAction(
                         EpisodeClickEvent(
                             getPlayerAction(activity),
@@ -2615,6 +2619,14 @@ class ResultViewModel2 : ViewModel() {
         )
     }
 
+    private var detailsLoadJob: Job? = null
+
+    internal fun isLoadingDetails(): Boolean = detailsLoadJob?.isActive == true
+
+    internal fun cancelDetailsLoading() {
+        detailsLoadJob?.cancel()
+    }
+
     fun load(
         activity: Activity?,
         url: String,
@@ -2623,8 +2635,9 @@ class ResultViewModel2 : ViewModel() {
         dubStatus: DubStatus,
         autostart: AutoResume?,
         loadTrailers: Boolean = true,
-    ) =
-        ioSafe {
+    ): Job {
+        detailsLoadJob?.cancel()
+        return viewModelScope.launchSafe(Dispatchers.IO) {
             _page.postValue(Resource.Loading(url))
             _episodes.postValue(Resource.Loading())
 
@@ -2640,7 +2653,7 @@ class ResultViewModel2 : ViewModel() {
                         "This provider does not exist"
                     )
                 )
-                return@ioSafe
+                return@launchSafe
             }
 
 
@@ -2651,30 +2664,32 @@ class ResultViewModel2 : ViewModel() {
                     api
                 )
             }
+            if (!isActive) return@launchSafe
 
             if (validUrlResource !is Resource.Success) {
                 if (validUrlResource is Resource.Failure) {
                     _page.postValue(validUrlResource)
                 }
 
-                return@ioSafe
+                return@launchSafe
             }
 
             val validUrl = validUrlResource.value
             val repo = APIRepository(api)
             currentRepo = repo
 
-            when (val data = repo.load(validUrl)) {
+            val data = repo.load(validUrl)
+            if (!isActive) return@launchSafe
+            when (data) {
                 is Resource.Failure -> {
                     _page.postValue(data)
                 }
 
                 is Resource.Success -> {
-                    if (!isActive) return@ioSafe
                     val loadResponse = ioWork {
                         applyMeta(data.value, currentMeta, currentSync).first
                     }
-                    if (!isActive) return@ioSafe
+                    if (!isActive) return@launchSafe
                     val mainId = loadResponse.getId()
 
                     preferDubStatus = getDub(mainId) ?: preferDubStatus
@@ -2703,7 +2718,7 @@ class ResultViewModel2 : ViewModel() {
                         updateFillers = showFillers,
                         apiRepository = repo
                     )
-                    if (!isActive) return@ioSafe
+                    if (!isActive) return@launchSafe
                     handleAutoStart(activity, autostart)
                 }
 
@@ -2711,5 +2726,6 @@ class ResultViewModel2 : ViewModel() {
                     debugException { "Invalid load result" }
                 }
             }
-        }
+        }.also { detailsLoadJob = it }
+    }
 }

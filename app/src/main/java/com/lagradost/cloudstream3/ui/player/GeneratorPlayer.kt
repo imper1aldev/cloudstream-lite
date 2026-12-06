@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.Spanned
 import android.util.Log
 import android.view.LayoutInflater
@@ -52,7 +53,6 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.CloudStreamApp
-import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.LoadResponse.Companion.getAniListId
@@ -90,8 +90,9 @@ import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper.ge
 import com.lagradost.cloudstream3.ui.player.source_priority.QualityProfileDialog
 import com.lagradost.cloudstream3.ui.lite.liteLinkLabel
 import com.lagradost.cloudstream3.ui.lite.LiteCandidate
-import com.lagradost.cloudstream3.ui.lite.chooseLiteUpgrade
 import com.lagradost.cloudstream3.ui.lite.chooseLiteStart
+import com.lagradost.cloudstream3.ui.lite.chooseLiteUpgrade
+import com.lagradost.cloudstream3.ui.lite.LiteAudioTiming
 import com.lagradost.cloudstream3.ui.lite.parseLiteLinkName
 import com.lagradost.cloudstream3.ui.lite.rankLiteLinks
 import com.lagradost.cloudstream3.ui.lite.LitePlaybackMetrics
@@ -117,9 +118,14 @@ import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.ui.settings.SettingsFragmentScreen.launchSafe
-import com.lagradost.cloudstream3.ui.subtitles.SUBTITLE_AUTO_SELECT_KEY
+import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
+import com.lagradost.cloudstream3.ui.subtitles.SUBTITLE_SELECTION_AUTO
+import com.lagradost.cloudstream3.ui.subtitles.SUBTITLE_SELECTION_NONE
+import com.lagradost.cloudstream3.ui.subtitles.chooseSubtitleLanguage
+import com.lagradost.cloudstream3.ui.subtitles.normalizeSubtitleLanguage
+import com.lagradost.cloudstream3.ui.subtitles.subtitleLanguageRank
+import com.lagradost.cloudstream3.ui.subtitles.subtitleSelectionPreference
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
-import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAutoSelectLanguageTagIETF
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragmentDialog2
 import com.lagradost.cloudstream3.utils.AppContextUtils.getShortSeasonText
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
@@ -207,11 +213,41 @@ class GeneratorPlayer : FullScreenPlayer() {
         usesLitePlayback(isLayout(PHONE or TV), viewModel.state.generatorState?.response?.apiName)
     private var litePlaybackInstance: Int? = null
     private var liteAwaitingRecovery = false
-    private var liteFinalChoiceMade = false
     private var liteManualSource = false
+    private var liteFinalChoiceMade = false
     private var liteStartupJob: Job? = null
+    private var liteAudioJob: Job? = null
+    private var liteAudioTiming = LiteAudioTiming()
+    private var liteAudioPlayer: Player? = null
+    private var liteAudioPreparation: LiteAudioPreparation? = null
+    private val litePreparationFailures = mutableSetOf<String>()
+    private var litePreviousWorkingLink: VideoLink? = null
     private val liteSlowStarts = mutableSetOf<String>()
     private var liteHandlingError = false
+
+    private class LiteAudioPreparation(val link: VideoLink, val id: String, val sinceMs: Long, val positionMs: Long) {
+        var cancel: (() -> Unit)? = null
+        var ready: CS3IPlayer.PreparedNexoLink? = null
+    }
+
+    private val liteAudioListener = object : Player.Listener {
+        override fun onRenderedFirstFrame() {
+            liteAudioTiming.firstFrame(SystemClock.elapsedRealtime())
+            reevaluateLiteAudio()
+        }
+
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) closeLiteAudioWindow()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) closeLiteAudioWindow()
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) reevaluateLiteAudio()
+        }
+    }
     private var nextEpisodeCard: NexoNextEpisodeCard? = null
     private var nextEpisodeJob: Job? = null
     private var nextEpisodePlayer: Player? = null
@@ -343,11 +379,15 @@ class GeneratorPlayer : FullScreenPlayer() {
                     native?.bufferedPosition ?: 0)
                 if (deadline.started) {
                     liteSlowStarts.remove(id)
+                    val switched = litePreviousWorkingLink != null
+                    litePreviousWorkingLink = null
+                    if (switched) reevaluateLiteAudio()
                     return@launch
                 }
                 if (!expired) continue
                 // A soft timeout never hides a source from the user's manual selector.
                 liteSlowStarts.add(id)
+                if (restorePreviousLiteSource()) return@launch
                 val next = orderedPlaybackLinks().firstOrNull {
                     it.shouldUseLink && it.link !in viewModel.state.erroredLinks &&
                         linkIdentity(it.link) != id && linkIdentity(it.link) !in liteSlowStarts
@@ -375,8 +415,14 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun prepareLitePlaybackInstance() {
         if (litePlaybackInstance == viewModel.state.instance) return
         litePlaybackInstance = viewModel.state.instance
-        liteFinalChoiceMade = false
+        liteAudioPlayer?.removeListener(liteAudioListener)
+        liteAudioPlayer = null
+        closeLiteAudioWindow()
+        liteAudioTiming = LiteAudioTiming()
+        litePreparationFailures.clear()
+        litePreviousWorkingLink = null
         liteManualSource = false
+        liteFinalChoiceMade = false
         liteAwaitingRecovery = false
         liteStartupJob?.cancel()
         liteSlowStarts.clear()
@@ -402,22 +448,9 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     @MainThread
     private fun maybeStartLitePlayback(extractionComplete: Boolean) {
+        if (!isResumed) return
         prepareLitePlaybackInstance()
         val links = orderedPlaybackLinks()
-        if (extractionComplete && !liteFinalChoiceMade) {
-            liteFinalChoiceMade = true
-            if (isPlayerActive.get() && !liteAwaitingRecovery && !liteManualSource &&
-                viewModel.state.loading is Resource.Success && selectSourceDialog?.isShowing != true
-            ) {
-                val currentId = currentSelectedLink?.let(::linkIdentity)
-                val upgrade = currentId?.let { chooseLiteUpgrade(links.filter {
-                    it.shouldUseLink && linkIdentity(it.link) !in liteSlowStarts
-                }.map(::liteCandidate), it) }
-                links.firstOrNull { linkIdentity(it.link) == upgrade }?.let {
-                    loadLink(it.link, true, preservePlaybackState = true, automaticStartup = true)
-                }
-            }
-        }
         if (liteAwaitingRecovery) {
             val next = getNextLink()
             if (next != null) {
@@ -426,16 +459,151 @@ class GeneratorPlayer : FullScreenPlayer() {
             } else if (extractionComplete) noLinksFound()
             return
         }
-        val id = chooseLiteStart(links.filter { it.shouldUseLink }.map(::liteCandidate),
-            extractionComplete, isPlayerActive.get())
-        if (id == null) {
-            if (extractionComplete && !isPlayerActive.get()) noLinksFound()
+        if (liteManualSource) return
+        val eligible = links.filter {
+            it.shouldUseLink && it.link !in viewModel.state.erroredLinks && linkIdentity(it.link) !in liteSlowStarts
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (isPlayerActive.get()) {
+            val lat = eligible.firstOrNull {
+                // These formats met the handoff budget repeatedly in the app on HPE.
+                val source = it.link.first ?: return@firstOrNull false
+                val measuredFormat = source.type == ExtractorLinkType.M3U8 ||
+                    (source.type == ExtractorLinkType.VIDEO && android.net.Uri.parse(source.url).lastPathSegment
+                        ?.endsWith(".mp4", ignoreCase = true) == true)
+                measuredFormat && liteAudioCode(it.link) == "LAT"
+            }
+            maybeSwitchToPreparedLat(lat?.link, now)
+            if (extractionComplete && liteAudioPreparation == null && litePreviousWorkingLink == null) {
+                maybeUpgradeLiteQuality(eligible)
+            }
             return
         }
-        val chosen = links.firstOrNull { linkIdentity(it.link) == id } ?: return
+        val lat = eligible.firstOrNull { liteAudioCode(it.link) == "LAT" }
+        val fallback = eligible.firstOrNull { liteAudioCode(it.link) != "LAT" }
+        val fallbackAudio = fallback?.link?.let(::liteAudioCode)
+        val foreignFallback = fallbackAudio != null && fallbackAudio != "CAST" && fallbackAudio != "SPA"
+        val hadFallback = liteAudioTiming.hasFallback
+        val normalDeadline = liteAudioTiming.startDeadline(now, fallback != null)
+        if (lat != null && !extractionComplete && hadFallback && normalDeadline != null &&
+            now < normalDeadline && foreignFallback
+        ) prepareLiteAudio(lat.link, now, if (isNextEpisode) 0L else getPos())
+        val preparation = liteAudioPreparation
+        val waiting = preparation?.takeIf { it.ready == null && foreignFallback }
+        val deadline = liteAudioTiming.startDeadline(now, fallback != null, waiting?.sinceMs)
+        val startCandidates = if (fallback == null) eligible else eligible.filter { linkIdentity(it.link) !in litePreparationFailures }
+        val id = chooseLiteStart(startCandidates.map(::liteCandidate), extractionComplete, alreadySelected = false,
+            fallbackAllowed = deadline != null && now >= deadline, preparingLatId = waiting?.id)
+        if (id == null) {
+            if (extractionComplete) noLinksFound()
+            else if (deadline != null) scheduleLiteAudioCheck(deadline - now)
+            return
+        }
+        val chosen = eligible.firstOrNull { linkIdentity(it.link) == id } ?: return
         if (!isPlayerActive.compareAndSet(false, true)) return
+        if (preparation?.id == id) preparation.ready?.let { (player as? CS3IPlayer)?.usePreparedNexoLink(it) }
         loadLink(chosen.link, false, automaticStartup = true)
         showPlayerMetadata()
+    }
+
+    private fun maybeUpgradeLiteQuality(eligible: List<DisplayLink>) {
+        if (liteFinalChoiceMade || viewModel.state.loading !is Resource.Success || liteHandlingError) return
+        liteFinalChoiceMade = true
+        if (selectSourceDialog?.isShowing == true || selectTrackDialog?.isShowing == true) return
+        val current = currentSelectedLink ?: return
+        val upgrade = chooseLiteUpgrade(eligible.map(::liteCandidate), linkIdentity(current)) ?: return
+        val next = eligible.firstOrNull { linkIdentity(it.link) == upgrade } ?: return
+        litePreviousWorkingLink = current
+        loadLink(next.link, true, preservePlaybackState = true, automaticStartup = true)
+    }
+
+    private fun liteAudioCode(link: VideoLink): String? = parseLiteLinkName(link.first?.name.orEmpty()).audioCode
+
+    private fun reevaluateLiteAudio() {
+        if (isLitePlayback() && view != null && viewLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            maybeStartLitePlayback(viewModel.state.loading !is Resource.Loading)
+        }
+    }
+
+    private fun scheduleLiteAudioCheck(delayMs: Long) {
+        liteAudioJob?.cancel()
+        val instance = viewModel.state.instance
+        liteAudioJob = viewLifecycleOwner.lifecycleScope.launch {
+            delay(delayMs.coerceAtLeast(1L))
+            liteAudioJob = null
+            if (instance == viewModel.state.instance) reevaluateLiteAudio()
+        }
+    }
+
+    private fun clearLiteAudioPreparation() {
+        liteAudioJob?.cancel()
+        liteAudioJob = null
+        val preparation = liteAudioPreparation
+        liteAudioPreparation = null
+        preparation?.cancel?.invoke()
+    }
+
+    private fun closeLiteAudioWindow() {
+        liteAudioTiming.closeSwitch()
+        clearLiteAudioPreparation()
+    }
+
+    private fun prepareLiteAudio(link: VideoLink, now: Long, positionMs: Long) {
+        val id = linkIdentity(link)
+        if (id in litePreparationFailures || liteAudioPreparation != null) return
+        val context = context ?: return
+        val media = link.first ?: return
+        val native = player as? CS3IPlayer ?: return
+        val preparation = LiteAudioPreparation(link, id, now, positionMs)
+        liteAudioPreparation = preparation
+        preparation.cancel = native.prepareNexoLink(context, media, positionMs) { result ->
+            if (liteAudioPreparation !== preparation) return@prepareNexoLink
+            if (result == null) {
+                litePreparationFailures.add(id)
+                clearLiteAudioPreparation()
+            } else {
+                preparation.ready = result
+            }
+            scheduleLiteAudioCheck(1)
+        }
+        if (preparation.cancel == null) {
+            liteAudioPreparation = null
+        }
+    }
+
+    private fun maybeSwitchToPreparedLat(lat: VideoLink?, now: Long) {
+        val native = playerView?.player ?: return
+        val activeLink = currentSelectedLink ?: return
+        if (!liteAudioTiming.canSwitch(now) || liteAudioCode(activeLink) == "LAT") {
+            clearLiteAudioPreparation()
+            return
+        }
+        if (lat == null || !native.isPlaying || native.isCurrentMediaItemLive ||
+            selectSourceDialog?.isShowing == true || selectTrackDialog?.isShowing == true
+        ) {
+            if (liteAudioPreparation != null) scheduleLiteAudioCheck(80)
+            return
+        }
+        prepareLiteAudio(lat, now, native.currentPosition + 700)
+        val preparation = liteAudioPreparation ?: return
+        val ready = preparation.ready
+        val position = native.currentPosition
+        if (ready != null && position in preparation.positionMs..(preparation.positionMs + 3_000)) {
+            (player as? CS3IPlayer)?.usePreparedNexoLink(ready)
+            closeLiteAudioWindow()
+            litePreviousWorkingLink = activeLink
+            loadLink(preparation.link, true, preservePlaybackState = true, automaticStartup = true)
+        } else {
+            scheduleLiteAudioCheck(80)
+        }
+    }
+
+    private fun restorePreviousLiteSource(): Boolean {
+        val previous = litePreviousWorkingLink ?: return false
+        litePreviousWorkingLink = null
+        if (previous in viewModel.state.erroredLinks) return false
+        loadLink(previous, true, preservePlaybackState = true, automaticStartup = true)
+        return true
     }
 
     private val currentMeta: Any? get() = viewModel.state.generatorState?.meta
@@ -444,7 +612,9 @@ class GeneratorPlayer : FullScreenPlayer() {
     private var isPlayerActive: AtomicBoolean = AtomicBoolean(false)
     private var isNextEpisode: Boolean = false // this is used to reset the watch time
 
-    private var preferredAutoSelectSubtitles: String? = null // null means do nothing, "" means none
+    private var subtitleSelection = SUBTITLE_SELECTION_AUTO
+    private var subtitleReevaluationPending = false
+    private var manuallySelectedSubtitle: SubtitleData? = null
     private val allMeta: List<ResultEpisode>?
         get() = viewModel.state.generatorState?.allMeta?.filterIsInstance<ResultEpisode>()
             ?.map { episode ->
@@ -455,18 +625,13 @@ class GeneratorPlayer : FullScreenPlayer() {
             }
 
     private fun setSubtitles(subtitle: SubtitleData?, userInitiated: Boolean): Boolean {
-        // If subtitle is changed and user initiated -> Save the language
-        if (subtitle != currentSelectedSubtitles && userInitiated) {
-            val subtitleLanguageTagIETF = if (subtitle == null) {
-                "" // -> No Subtitles
-            } else {
-                subtitle.getIETF_tag()
-            }
-
-            if (subtitleLanguageTagIETF != null) {
-                Log.i(TAG, "Set SUBTITLE_AUTO_SELECT_KEY to '$subtitleLanguageTagIETF'")
-                setKey(SUBTITLE_AUTO_SELECT_KEY, subtitleLanguageTagIETF)
-                preferredAutoSelectSubtitles = subtitleLanguageTagIETF
+        if (userInitiated) {
+            manuallySelectedSubtitle = subtitle
+            val language = if (subtitle == null) SUBTITLE_SELECTION_NONE else
+                normalizeSubtitleLanguage(subtitle.languageCode) ?: subtitle.getIETF_tag()
+            if (language != null) {
+                subtitleSelection = language
+                context?.subtitleSelectionPreference()?.set(language)
             }
         }
 
@@ -489,6 +654,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             player.setPreferredAudioTrack(preferredAudioTrackLanguage)
         }
         updatePlayerInfo()
+        scheduleSubtitleSelection()
     }
 
     override fun playerStatusChanged() {
@@ -700,6 +866,9 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun playerUpdated(player: Any?) {
         super.playerUpdated(player)
+        liteAudioPlayer?.removeListener(liteAudioListener)
+        liteAudioPlayer = (player as? Player)?.takeIf { isLitePlayback() }
+        liteAudioPlayer?.addListener(liteAudioListener)
         liteMetrics.attach(if (isLitePlayback()) player else null)
         if (player != null) {
             advancingEpisode = false
@@ -772,6 +941,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun loadLink(link: VideoLink?, sameEpisode: Boolean, preservePlaybackState: Boolean = false, automaticStartup: Boolean = false) {
         if (link == null) return
         liteStartupJob?.cancel()
+        clearLiteAudioPreparation()
         if (isLitePlayback()) prepareLitePlaybackInstance()
         // Buffering is not a user pause. Snapshot intent before detaching the old player.
         val shouldPlay = if (preservePlaybackState) playerView?.player?.playWhenReady ?: player.getIsPlaying() else true
@@ -811,6 +981,12 @@ class GeneratorPlayer : FullScreenPlayer() {
         context?.let { ctx ->
             val (url, uri) = link
             val subtitles = viewModel.state.subtitles
+            if (!sameEpisode) manuallySelectedSubtitle = null
+            val langCode = subtitleLanguageForAudio(null)
+            val externalSubtitles = subtitles.filter { it.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO }
+            val preferredSubtitle = manuallySelectedSubtitle?.takeIf { it in externalSubtitles }
+                ?: getAutoSelectSubtitle(externalSubtitles, langCode)
+            currentSelectedSubtitles = preferredSubtitle
             player.loadPlayer(
                 ctx,
                 sameEpisode,
@@ -820,9 +996,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                     if (isNextEpisode) 0L else getPos()
                 },
                 subtitles,
-                (if (sameEpisode) currentSelectedSubtitles else null) ?: getAutoSelectSubtitle(
-                    subtitles, settings = true, downloads = true
-                ),
+                preferredSubtitle,
                 autoPlay = shouldPlay,
                 preview = true
             )
@@ -952,7 +1126,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             currentSubtitle = currentSubtitles.getOrNull(position) ?: return@setOnItemClickListener
         }
 
-        var currentLanguageTagIETF: String = getAutoSelectLanguageTagIETF()
+        var currentLanguageTagIETF: String = preferredSubtitleSearchLanguage(context)
 
 
         fun setSubtitlesList(list: List<AbstractSubtitleEntities.SubtitleEntity>) {
@@ -1173,6 +1347,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (subtitleData.isEmpty()) return
         val ctx = context ?: return
         val selectedSubtitle = subtitleData.first()
+        manuallySelectedSubtitle = selectedSubtitle
         viewModel.addSubtitles(subtitleData.toSet())
 
         // this is used instead of observe(viewModel._currentSubs), because observe is too slow
@@ -1369,7 +1544,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                     val metadata = getMetaData()
                     val queryName = metadata.name ?: currentLoadResponse?.name
                     if (queryName != null) {
-                        val currentLanguageTagIETF: String = getAutoSelectLanguageTagIETF()
+                        val currentLanguageTagIETF = preferredSubtitleSearchLanguage(ctx)
                         val loadFromFirstSubsFooter: TextView = layoutInflater.inflate(
                             R.layout.sort_bottom_footer_add_choice, null
                         ) as TextView
@@ -1595,6 +1770,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
                 updateSubtitleOptionList()
 
+                var subtitlePicked = false
                 subtitleList.setOnItemClickListener { _, _, which, _ ->
                     if (which > subtitlesGrouped.size) {
                         // Since android TV is funky the setOnItemClickListener will be triggered
@@ -1607,6 +1783,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                         val child = subtitleList.adapter.getView(which, null, subtitleList)
                         child?.performClick()
                     } else {
+                        subtitlePicked = true
                         if (subtitleGroupIndex != which) {
                             subtitleGroupIndex = which
                             subtitleOptionIndex =
@@ -1728,11 +1905,13 @@ class GeneratorPlayer : FullScreenPlayer() {
                     }
                     if (liteDialog) {
                         liteManualSource = true
+                        litePreviousWorkingLink = null
+                        closeLiteAudioWindow()
                         liteStartupJob?.cancel()
                     }
                     var init = if (liteDialog) selectedLink?.link?.let(::linkIdentity) != currentSelectedLink?.let(::linkIdentity)
                         else sourceIndex != startSource
-                    if (subtitleGroupIndex != subtitleGroupIndexStart || subtitleOptionIndex != subtitleOptionIndexStart) {
+                    if (subtitlePicked || subtitleGroupIndex != subtitleGroupIndexStart || subtitleOptionIndex != subtitleOptionIndexStart) {
                         init = init or if (subtitleGroupIndex <= 0) {
                             noSubtitles()
                         } else {
@@ -1889,6 +2068,10 @@ class GeneratorPlayer : FullScreenPlayer() {
 
                 binding.applyBtt.setOnClickListener {
                     val currentTrack = currentAudioTracks.getOrNull(audioIndexStart)
+                    if (isLitePlayback() && currentTrack != tracks.currentAudioTrack) {
+                        liteFinalChoiceMade = true
+                        closeLiteAudioWindow()
+                    }
                     player.setPreferredAudioTrack(
                         currentTrack?.language,
                         currentTrack?.id,
@@ -1899,6 +2082,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                     val width = currentVideo?.width ?: NO_VALUE
                     val height = currentVideo?.height ?: NO_VALUE
                     if (width != NO_VALUE && height != NO_VALUE) {
+                        if (isLitePlayback() && currentVideo != tracks.currentVideoTrack) liteFinalChoiceMade = true
                         player.setMaxVideoSize(width, height, currentVideo?.id)
                     }
                     trackDialog.dismissSafe(activity)
@@ -1917,6 +2101,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
 
         Log.w(TAG, "Playback error ${(exception as? androidx.media3.common.PlaybackException)?.errorCodeName ?: exception.javaClass.simpleName}")
+
+        if (isLitePlayback() && restorePreviousLiteSource()) return
 
         if (isLitePlayback() && !hasNextMirror() && viewModel.state.loading is Resource.Loading) {
             liteAwaitingRecovery = true
@@ -1958,6 +2144,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (isLitePlayback()) {
             prepareLitePlaybackInstance()
             liteManualSource = true
+            litePreviousWorkingLink = null
+            closeLiteAudioWindow()
             liteStartupJob?.cancel()
         }
         // We don't want double load when you skip loading
@@ -2064,7 +2252,11 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun nextMirror() {
-        if (isLitePlayback() && !liteHandlingError) liteManualSource = true
+        if (isLitePlayback() && !liteHandlingError) {
+            liteManualSource = true
+            litePreviousWorkingLink = null
+            closeLiteAudioWindow()
+        }
         val nextLink = getNextLink()
         if (nextLink == null) {
             if (isLitePlayback() && viewModel.state.loading is Resource.Loading) {
@@ -2080,6 +2272,9 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun onDestroyView() {
         liteStartupJob?.cancel()
+        liteAudioPlayer?.removeListener(liteAudioListener)
+        liteAudioPlayer = null
+        closeLiteAudioWindow()
         observeNextEpisode(null)
         nextEpisodeCard = null
         selectSourceDialog?.dismissSafe(activity)
@@ -2088,8 +2283,16 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun onPause() {
         resetNextEpisodeTiming()
-        if (isLitePlayback()) viewModel.cancelNextLinks()
+        if (isLitePlayback()) {
+            closeLiteAudioWindow()
+            viewModel.cancelNextLinks()
+        }
         super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        view?.post { reevaluateLiteAudio() }
     }
 
     override fun onDestroy() {
@@ -2163,74 +2366,52 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
     }
 
-    private fun getAutoSelectSubtitle(
-        subtitles: Set<SubtitleData>, settings: Boolean, downloads: Boolean
-    ): SubtitleData? {
-        val langCode = preferredAutoSelectSubtitles ?: return null
-        if (downloads) {
-            sortSubs(subtitles).firstOrNull {
-                it.origin == SubtitleOrigin.DOWNLOADED_FILE && it.matchesLanguageCode(
-                    langCode
-                )
-            }?.let { return it }
-        }
-
-        if (!settings) return null
-
-        return sortSubs(subtitles).firstOrNull { it.matchesLanguageCode(langCode) }
+    private fun subtitleLanguageForAudio(audioLanguage: String?): String? {
+        val ctx = context ?: return null
+        return chooseSubtitleLanguage(subtitleSelection, getCurrentLocale(ctx), audioLanguage,
+            currentSelectedLink?.let(::liteAudioCode))
     }
 
-    private fun autoSelectFromSettings(): Boolean {
-        // auto select subtitle based on settings
-        val langCode = preferredAutoSelectSubtitles
-        val current = player.getCurrentPreferredSubtitle()
-        Log.i(TAG, "autoSelectFromSettings = $current")
-        context?.let { ctx ->
-            // Only use the player preferred subtitle if it matches the available language
-            if (current != null && (langCode == null || current.matchesLanguageCode(langCode))) {
-                if (setSubtitles(current, false)) {
-                    player.saveData()
-                    player.reloadPlayer(ctx)
-                    player.handleEvent(CSPlayerEvent.Play)
-                    return true
-                }
-            } else if (!langCode.isNullOrEmpty()) {
-                getAutoSelectSubtitle(
-                    viewModel.state.subtitles, settings = true, downloads = false
-                )?.let { sub ->
-                    if (setSubtitles(sub, false)) {
-                        player.saveData()
-                        player.reloadPlayer(ctx)
-                        player.handleEvent(CSPlayerEvent.Play)
-                        return true
-                    }
-                }
+    private fun preferredSubtitleSearchLanguage(ctx: Context): String = when (subtitleSelection) {
+        SUBTITLE_SELECTION_AUTO -> getCurrentLocale(ctx)
+        SUBTITLE_SELECTION_NONE -> ""
+        else -> subtitleSelection
+    }
+
+    private fun getAutoSelectSubtitle(subtitles: Collection<SubtitleData>, langCode: String?): SubtitleData? {
+        langCode ?: return null
+        return sortSubs(subtitles.toSet()).mapNotNull { subtitle ->
+            val language = normalizeSubtitleLanguage(subtitle.languageCode) ?: subtitle.getIETF_tag()
+            val rank = subtitleLanguageRank(language, langCode)
+                .takeIf { it > 0 } ?: return@mapNotNull null
+            subtitle to (rank * 2 + if (subtitle.origin == SubtitleOrigin.DOWNLOADED_FILE) 1 else 0)
+        }.maxByOrNull { it.second }?.first
+    }
+
+    private fun scheduleSubtitleSelection() {
+        val owner = view ?: return
+        if (subtitleReevaluationPending) return
+        subtitleReevaluationPending = true
+        owner.post {
+            subtitleReevaluationPending = false
+            if (view !== owner || currentSelectedLink == null) return@post
+            val ctx = context ?: return@post
+            val tracks = player.getVideoTracks()
+            val allTextIds = tracks.allTextTracks.mapTo(mutableSetOf()) { it.id }
+            val candidates = viewModel.state.subtitles.filter {
+                it.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO || it.getId() in allTextIds
             }
-        }
-        return false
-    }
-
-    private fun autoSelectFromDownloads() {
-        if (player.getCurrentPreferredSubtitle() != null) {
-            return
-        }
-        val sub =
-            getAutoSelectSubtitle(viewModel.state.subtitles, settings = false, downloads = true)
-                ?: return
-        val ctx = context ?: return
-        if (!setSubtitles(sub, false)) {
-            return
-        }
-        player.saveData()
-        player.reloadPlayer(ctx)
-        player.handleEvent(CSPlayerEvent.Play)
-    }
-
-    private fun autoSelectSubtitles() {
-        //Log.i(TAG, "autoSelectSubtitles")
-        safe {
-            if (!autoSelectFromSettings()) {
-                autoSelectFromDownloads()
+            val chosen = manuallySelectedSubtitle?.takeIf { it in candidates }
+                ?: getAutoSelectSubtitle(candidates, subtitleLanguageForAudio(tracks.currentAudioTrack?.language))
+            if (chosen == currentSelectedSubtitles && player.getCurrentPreferredSubtitle()?.let { it != chosen } != true) {
+                return@post
+            }
+            val native = playerView?.player
+            val shouldPlay = native?.playWhenReady ?: player.getIsPlaying()
+            if (setSubtitles(chosen, false)) {
+                player.saveData()
+                player.reloadPlayer(ctx)
+                player.handleEvent(if (shouldPlay) CSPlayerEvent.Play else CSPlayerEvent.Pause)
             }
         }
     }
@@ -2671,7 +2852,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         sync.updateUserData()
 
-        preferredAutoSelectSubtitles = getAutoSelectLanguageTagIETF()
+        subtitleSelection = requireContext().subtitleSelectionPreference().get()
 
         val selectedLink = currentSelectedLink
         if (selectedLink == null) {
@@ -2711,13 +2892,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             if (instance != viewModel.state.instance) return@observe // Outdated observe
             player.setActiveSubtitles(subtitles)
 
-            // If the file is downloaded then do not select auto select the subtitles
-            // Downloaded subtitles cannot be selected immediately after loading since
-            // player.getCurrentPreferredSubtitle() cannot fetch data from non-loaded subtitles
-            // Resulting in unselecting the downloaded subtitle
-            if (subtitles.lastOrNull()?.origin != SubtitleOrigin.DOWNLOADED_FILE) {
-                autoSelectSubtitles()
-            }
+            scheduleSubtitleSelection()
         }
         observe(viewModel.loadingLinks) { (loading, instance) ->
             if (instance != viewModel.state.instance) return@observe // Outdated observe

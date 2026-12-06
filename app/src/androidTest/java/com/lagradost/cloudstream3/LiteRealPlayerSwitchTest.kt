@@ -66,12 +66,12 @@ class LiteRealPlayerSwitchTest {
             try { block(f,server) } finally { setting.set(previous) }
         } }
     }
-    @Test fun bufferingUpgradePreservesPlayIntent() = real { f,server ->
+    @Test fun stalledStartupRecoveryPreservesPlayIntent() = real { f,server ->
         f.emit("LAT",quality=720,url=server.url("wait"))
         f.await(10000) { state(f) { it.playbackState==Player.STATE_BUFFERING && it.playWhenReady } }
         var old:Player?=null;f.scenario.onActivity { old=f.fragment.playerView?.player }
         f.emit("LAT",quality=1080,url=server.url("good"));f.finish()
-        f.await(10000) { state(f) { it!==old } }
+        f.await(12000) { state(f) { it!==old } }
         assertTrue("Buffering was converted into a permanent pause",state(f) { it.playWhenReady })
         try {
             f.await(10000) { state(f) { it.isPlaying && it.currentPosition>150 } }
@@ -83,25 +83,48 @@ class LiteRealPlayerSwitchTest {
             throw AssertionError(diagnostic,failure)
         }
     }
-    @Test fun playingUpgradeContinuesFromSavedPosition() = real { f,server ->
+    @Test fun finalQualityUpgradeKeepsPlaybackPosition() = real { f,server ->
         f.emit("LAT",quality=720,url=server.url("early"))
         f.await(10000) { state(f) { it.isPlaying } }
         f.scenario.onActivity { f.fragment.playerView?.player?.seekTo(5000) }
         f.await(10000) { state(f) { it.isPlaying && it.currentPosition>=5000 } }
         var old:Player?=null;f.scenario.onActivity { old=f.fragment.playerView?.player }
-        f.emit("LAT",quality=1080,url=server.url("better"));f.finish()
-        f.await(10000) { state(f) { it!==old } }
-        assertTrue("Replacing a playing source paused its successor",state(f) { it.playWhenReady })
-        f.await(10000) { state(f) { it.isPlaying && it.currentPosition>=4900 } }
+        f.emit("LAT",quality=1080,url=server.url("better"))
+        assertTrue(state(f) { it === old && it.isPlaying })
+        f.finish()
+        f.await(10000) { state(f) { it.currentMediaItem?.localConfiguration?.uri?.path == "/better" && it.isPlaying && it.currentPosition >= 4900 } }
     }
-    @Test fun deliberatelyPausedUpgradeStaysPaused() = real { f,server ->
-        f.emit("LAT",quality=720,url=server.url("early"));f.await(10000) { state(f) { it.isPlaying } }
+    @Test fun deliberatelyPausedSourceStaysPausedWhenLatArrives() = real { f,server ->
+        f.emit("CAST",quality=720,url=server.url("early"));f.await(10000) { state(f) { it.isPlaying } }
         f.scenario.onActivity { f.fragment.playerView?.player?.apply { seekTo(5000);pause() } }
         f.await(10000) { state(f) { !it.playWhenReady && it.currentPosition>=4900 } }
         var old:Player?=null;f.scenario.onActivity { old=f.fragment.playerView?.player }
         f.emit("LAT",quality=1080,url=server.url("better"));f.finish()
-        f.await(10000) { state(f) { it!==old && it.playbackState==Player.STATE_READY } }
-        assertTrue("Explicit pause must survive source replacement",state(f) { !it.playWhenReady && it.currentPosition>=4900 })
+        assertTrue(state(f) { it === old && !it.playWhenReady && it.currentPosition >= 4900 })
+    }
+    @Test fun finalQualityUpgradeKeepsAnExplicitPause() = real { f, server ->
+        f.emit("LAT", quality = 720, url = server.url("early"))
+        f.await(10_000) { state(f) { it.isPlaying } }
+        f.scenario.onActivity { f.fragment.playerView?.player?.apply { seekTo(5_000); pause() } }
+        f.await(10_000) { state(f) { !it.playWhenReady && it.currentPosition >= 4_900 } }
+        f.emit("LAT", quality = 1080, url = server.url("better"))
+        f.finish()
+        f.await(10_000) { state(f) {
+            it.currentMediaItem?.localConfiguration?.uri?.path == "/better" &&
+                it.playbackState == Player.STATE_READY && !it.playWhenReady && it.currentPosition >= 4_900
+        } }
+    }
+
+    @Test fun failedFinalQualityUpgradeRestoresTheWorkingSource() = real { f, server ->
+        f.emit("LAT", quality = 720, url = server.url("early"))
+        f.await(10_000) { state(f) { it.isPlaying && it.currentPosition >= 700 } }
+        f.emit("LAT", quality = 1080, url = server.url("fail"))
+        f.finish()
+        f.await(12_000) {
+            f.vm.state.erroredLinks.isNotEmpty() && state(f) {
+                it.isPlaying && it.currentMediaItem?.localConfiguration?.uri?.path == "/early" && it.currentPosition >= 700
+            }
+        }
     }
     @Test fun nativeHttpFailureFallsThroughToAnotherServer() = real { f,server ->
         f.emit("CAST",url=server.url("good"))
@@ -111,15 +134,14 @@ class LiteRealPlayerSwitchTest {
         f.finish()
         assertTrue(state(f) { it.playWhenReady })
     }
-    @Test fun automaticHttpRetryStillAllowsFinalUpgradeAndPreservesPosition() = real { f,server ->
+    @Test fun automaticHttpRetryStillAllowsFinalQualityUpgrade() = real { f,server ->
         f.emit("LAT",quality=2160,url=server.url("fail"))
         f.emit("LAT",quality=720,url=server.url("good"))
         f.await(12000) { state(f) { it.isPlaying && it.currentMediaItem?.localConfiguration?.uri?.path=="/good" && it.currentPosition>1200 } }
         assertTrue("HTTP failure was not recorded",f.vm.state.erroredLinks.isNotEmpty())
         var before=0L;f.scenario.onActivity { before=f.fragment.playerView!!.player!!.currentPosition }
         f.emit("LAT",quality=1080,url=server.url("better"));f.finish()
-        f.await(8000) { state(f) { it.isPlaying && it.currentMediaItem?.localConfiguration?.uri?.path=="/better" } }
-        assertTrue("Automatic retry upgrade lost position or playing intent",state(f) { it.playWhenReady && it.currentPosition>=before-500 })
+        f.await(10000) { state(f) { it.isPlaying && it.currentMediaItem?.localConfiguration?.uri?.path == "/better" && it.currentPosition >= before - 500 } }
     }
     @Test fun stalledAutomaticSourceUsesAvailableLatBeforeExtractionFinishes() = real { f,server ->
         f.emit("LAT",quality=2160,url=server.url("wait"))
@@ -136,7 +158,7 @@ class LiteRealPlayerSwitchTest {
         assertTrue("Source extraction must continue",f.vm.state.loading is com.lagradost.cloudstream3.mvvm.Resource.Loading)
         assertTrue("Slow sources must remain manually available",f.vm.state.erroredLinks.isEmpty())
         f.emit("LAT",quality=1080,url=server.url("better"));f.finish()
-        f.await(10000) { state(f) { it.isPlaying && it.currentMediaItem?.localConfiguration?.uri?.path=="/better" } }
+        f.await(10000) { state(f) { it.isPlaying && it.currentMediaItem?.localConfiguration?.uri?.path == "/better" } }
     }
     @Test fun expiredAttemptWaitsForLateAlternativeWithoutClosingPlayer() = real { f,server ->
         f.emit("LAT",url=server.url("wait"))

@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -27,11 +29,11 @@ import androidx.navigation.fragment.findNavController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.utils.UIHelper.hideKeyboard
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.Resource
-import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
 import com.lagradost.cloudstream3.ui.lite.*
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
 import com.lagradost.cloudstream3.utils.BaseComposeFragment
@@ -83,18 +85,28 @@ class SearchFragment2 : BaseComposeFragment() {
         val history by model.accountHistory.liteState()
         val moreError by model.moreError.liteState(false)
         val moreLoading by model.moreLoading.liteState(false)
-        fun search() {
-            model.reloadRepos()
-            model.searchAndCancel(query.trim(), setOf(ALLOWED_PLUGIN_API_NAME), ignoreSettings = true)
-        }
-        LaunchedEffect(query) {
-            if (query.trim().length < 2) {
+        fun editQuery(text: String) {
+            if (text.trim() != query.trim()) {
                 model.clearSearch()
-                model.updateHistory()
-            } else if (query.trim() != model.lastQuery || model.searchResponse.value == null) {
-                delay(500)
                 gridState.requestScrollToItem(0)
-                search()
+            }
+            query = text
+        }
+        fun confirmSearch(text: String, historyKey: String? = null) {
+            if (text.trim().length < 2) return
+            editQuery(text)
+            keyboard?.hide()
+            model.confirmNexoSearch(text, historyKey)
+        }
+        val searchQuery = query.trim()
+        LaunchedEffect(searchQuery) {
+            if (searchQuery.length < 2) {
+                model.updateHistory()
+            } else if (searchQuery != model.lastQuery) {
+                delay(500)
+                if (searchQuery == query.trim() && searchQuery != model.lastQuery) {
+                    model.previewNexoSearch(searchQuery)
+                }
             }
         }
         Column(Modifier.fillMaxSize().background(LiteColors.background)) {
@@ -106,16 +118,18 @@ class SearchFragment2 : BaseComposeFragment() {
                 }, modifier = Modifier.size(48.dp)) {
                     Icon(painterResource(R.drawable.ic_baseline_arrow_back_24), stringResource(R.string.go_back))
                 }
-                OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
+                OutlinedTextField(value = query, onValueChange = ::editQuery, singleLine = true,
                     label = { Text(stringResource(R.string.title_search)) },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { confirmSearch(query) }),
                     trailingIcon = if (query.isEmpty()) null else ({
-                        IconButton(onClick = { query = ""; keyboard?.hide() }) {
+                        IconButton(onClick = { editQuery(""); keyboard?.hide() }) {
                             Icon(painterResource(R.drawable.ic_baseline_close_24), stringResource(R.string.nexo_clear_query))
                         }
                     }),
                     modifier = Modifier.weight(1f).focusRequester(focusRequester))
             }
-            if (query.trim().length < 2) {
+            if (searchQuery.length < 2) {
                 val recent = history?.takeIf { it.account == currentAccount }
                 if (recent != null && recent.items.isNotEmpty()) {
                     TextButton(onClick = {
@@ -127,7 +141,9 @@ class SearchFragment2 : BaseComposeFragment() {
                     LazyColumn(Modifier.padding(horizontal = LiteSpacing.screenPadding)) {
                         items(recent.items, key = { it.key }) { item ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(onClick = { if (recent.account == currentAccount) query = item.searchText }, modifier = Modifier.weight(1f)) {
+                                TextButton(onClick = {
+                                    if (recent.account == currentAccount) confirmSearch(item.searchText, item.key)
+                                }, modifier = Modifier.weight(1f)) {
                                     Text(item.searchText, Modifier.fillMaxWidth(), maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                                 IconButton(onClick = { model.removeFromHistory(recent.account, item.key) }, modifier = Modifier.size(48.dp)) {
@@ -138,9 +154,9 @@ class SearchFragment2 : BaseComposeFragment() {
                         }
                     }
                 }
-            } else when (val current = results) {
+            } else when (val current = results.takeIf { searchQuery == model.lastQuery }) {
                 null, is Resource.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) { CircularProgressIndicator() }
-                is Resource.Failure -> LiteErrorState(stringResource(R.string.error), ::search)
+                is Resource.Failure -> LiteErrorState(stringResource(R.string.error), { model.previewNexoSearch(searchQuery) })
                 is Resource.Success -> if (current.value.list.isEmpty()) LiteEmptyState(stringResource(R.string.no_data))
                 else key(model.lastQuery) {
                     LiteGrid(current.value.list, { loadResult(it.url, it.apiName, it.name) },

@@ -40,6 +40,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.source.preload.PreCacheHelper
 import androidx.media3.datasource.cronet.CronetDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderCounters
@@ -152,6 +153,76 @@ class CS3IPlayer : IPlayer {
     var cacheSize = 0L
     var simpleCacheSize = 0L
     var videoBufferMs = 0L
+
+    internal data class PreparedNexoLink(val link: ExtractorLink, val item: MediaItem, val cache: SimpleCache)
+    private var preparedNexoLink: PreparedNexoLink? = null
+
+    @MainThread
+    internal fun usePreparedNexoLink(prepared: PreparedNexoLink) {
+        preparedNexoLink = prepared
+    }
+
+    @MainThread
+    internal fun prepareNexoLink(
+        context: Context,
+        link: ExtractorLink,
+        positionMs: Long,
+        onResult: (PreparedNexoLink?) -> Unit,
+    ): (() -> Unit)? {
+        val mime = when (link.type) {
+            ExtractorLinkType.VIDEO -> MimeTypes.VIDEO_MP4
+            ExtractorLinkType.M3U8 -> MimeTypes.APPLICATION_M3U8
+            ExtractorLinkType.DASH -> MimeTypes.APPLICATION_MPD
+            else -> return null
+        }
+        if (link is DrmExtractorLink || link is ExtractorLinkPlayList || !link.audioTracks.isNullOrEmpty()) return null
+        if (Uri.parse(link.url).scheme !in setOf("http", "https")) return null
+        return runCatching {
+            val cache = nexoPreparationCache ?: getCache(context, 16L * 1024 * 1024, "nexo-lat")
+                ?.also { nexoPreparationCache = it } ?: return null
+            val interceptor = getApiFromNameNull(link.source)?.getVideoInterceptor(link)
+            val source = createVideoSource(link, tryCreateEngine(context, simpleCacheSize), interceptor)
+            val item = getMediaItem(mime, link.url)
+            var prepared: MediaItem? = null
+            var complete = false
+            var delivered = false
+            fun deliver(result: PreparedNexoLink?) {
+                if (delivered) return
+                delivered = true
+                onResult(result)
+            }
+            fun finishIfReady() {
+                val updatedItem = prepared ?: return
+                if (complete) deliver(PreparedNexoLink(link, updatedItem, cache))
+            }
+            val helper = PreCacheHelper.Factory(context, cache, source, Looper.getMainLooper())
+                .setListener(object : PreCacheHelper.Listener {
+                    override fun onPrepared(originalMediaItem: MediaItem, updatedMediaItem: MediaItem) {
+                        prepared = updatedMediaItem
+                        finishIfReady()
+                    }
+
+                    override fun onPreCacheProgress(mediaItem: MediaItem, contentLength: Long, bytesDownloaded: Long, percentageDownloaded: Float) {
+                        if (bytesDownloaded > 8L * 1024 * 1024) {
+                            deliver(null)
+                            return
+                        }
+                        complete = percentageDownloaded >= 99.9f || contentLength > 0 && bytesDownloaded >= contentLength
+                        finishIfReady()
+                    }
+
+                    override fun onPrepareError(mediaItem: MediaItem, error: java.io.IOException) = deliver(null)
+                    override fun onDownloadError(mediaItem: MediaItem, error: java.io.IOException) = deliver(null)
+                })
+                .create(item)
+            helper.preCache(positionMs, 4_000)
+            val cancel = {
+                delivered = true
+                helper.release(false)
+            }
+            cancel
+        }.getOrNull()
+    }
 
     val imageGenerator = IPreviewGenerator.new()
 
@@ -317,7 +388,8 @@ class CS3IPlayer : IPlayer {
                 }
             }
 
-            loadOnlinePlayer(context, link)
+            val prepared = preparedNexoLink.also { preparedNexoLink = null }?.takeIf { it.link === link }
+            loadOnlinePlayer(context, link, prepared = prepared)
         } else if (data != null) {
             (imageGenerator as? PreviewGenerator)?.let { gen ->
                 if (preview) {
@@ -518,33 +590,21 @@ class CS3IPlayer : IPlayer {
             )
             return false
         }
-        // Handle subtitle based on status
-        when (subtitleHelper.subtitleStatus(subtitle)) {
-            SubtitleStatus.REQUIRES_RELOAD -> {
-                Log.i(TAG, "setPreferredSubtitles REQUIRES_RELOAD")
-                return true
-            }
-
-            SubtitleStatus.NOT_FOUND -> {
-                Log.i(TAG, "setPreferredSubtitles NOT_FOUND")
-                return true
-            }
-
-            SubtitleStatus.IS_ACTIVE -> {
-                Log.i(TAG, "setPreferredSubtitles IS_ACTIVE")
-                exoPlayer?.currentTracks?.groups
-                    ?.filter { it.type == TRACK_TYPE_TEXT }
-                    ?.getTrack(subtitle.getId())
-                    ?.let { (trackGroup, trackIndex) ->
-                        trackSelector.setParameters(
-                            trackSelector.buildUponParameters()
-                                .setTrackTypeDisabled(TRACK_TYPE_TEXT, false)
-                                .setOverrideForType(TrackSelectionOverride(trackGroup, trackIndex))
-                        )
-                    }
-                return false
-            }
+        val track = exoPlayer?.currentTracks?.groups
+            ?.filter { it.type == TRACK_TYPE_TEXT }
+            ?.getTrack(subtitle.getId())
+        if (track != null) {
+            val (group, index) = track
+            trackSelector.setParameters(
+                trackSelector.buildUponParameters()
+                    .setTrackTypeDisabled(TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(TrackSelectionOverride(group, index))
+            )
+            return false
         }
+        // Embedded tracks arrive with the media. Reload only to add an external subtitle source.
+        return subtitle.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO &&
+            subtitleHelper.subtitleStatus(subtitle) != SubtitleStatus.IS_ACTIVE
     }
 
     private var currentSubtitleOffset: Long = 0
@@ -742,6 +802,7 @@ class CS3IPlayer : IPlayer {
             }
 
         private var simpleCache: SimpleCache? = null
+        private var nexoPreparationCache: SimpleCache? = null
 
         /// Create a small factory for small things, no cache, no cronet
         private fun createOnlineSource(
@@ -848,12 +909,12 @@ class CS3IPlayer : IPlayer {
             )
         }
 
-        private fun getCache(context: Context, cacheSize: Long): SimpleCache? {
+        private fun getCache(context: Context, cacheSize: Long, directory: String = "exoplayer"): SimpleCache? {
             return try {
                 val databaseProvider = StandaloneDatabaseProvider(context)
                 SimpleCache(
                     File(
-                        context.cacheDir, "exoplayer"
+                        context.cacheDir, directory
                     ).also { deleteFileOnExit(it) }, // Ensures always fresh file
                     LeastRecentlyUsedCacheEvictor(cacheSize),
                     databaseProvider
@@ -1090,7 +1151,8 @@ class CS3IPlayer : IPlayer {
          **/
         maxVideoHeight: Int? = null,
         /** External audio tracks to merge with the video */
-        audioSources: List<MediaSource> = emptyList()
+        audioSources: List<MediaSource> = emptyList(),
+        preparedCache: SimpleCache? = null,
     ): ExoPlayer {
         val exoPlayerBuilder =
             ExoPlayer.Builder(context)
@@ -1310,11 +1372,11 @@ class CS3IPlayer : IPlayer {
         val dataSourceFactory = if (onlineSource == null) {
             null
         } else {
-            if (simpleCache == null)
+            if (simpleCache == null && preparedCache == null)
                 simpleCache = getCache(context, simpleCacheSize)
 
             val cacheFactory = CacheDataSource.Factory().apply {
-                simpleCache?.let { setCache(it) }
+                (preparedCache ?: simpleCache)?.let { setCache(it) }
                 setUpstreamDataSourceFactory(onlineSource)
             }
             cacheFactory
@@ -1435,6 +1497,7 @@ class CS3IPlayer : IPlayer {
         subSources: List<SingleSampleMediaSource>,
         audioSources: List<MediaSource> = emptyList(),
         onlineSource: HttpDataSource.Factory? = null,
+        preparedCache: SimpleCache? = null,
     ) {
         Log.i(TAG, "loadExo")
         val settingsManager = PreferenceManager.getDefaultSharedPreferences(context)
@@ -1468,6 +1531,7 @@ class CS3IPlayer : IPlayer {
                 subtitleOffset = currentSubtitleOffset,
                 maxVideoHeight = maxVideoHeight,
                 audioSources = audioSources,
+                preparedCache = preparedCache,
                 onlineSource = onlineSource,
             )
 
@@ -1860,7 +1924,7 @@ class CS3IPlayer : IPlayer {
 
     @SuppressLint("UnsafeOptInUsageError")
     @MainThread
-    private fun loadOnlinePlayer(context: Context, link: ExtractorLink, retry: Boolean = false) {
+    private fun loadOnlinePlayer(context: Context, link: ExtractorLink, retry: Boolean = false, prepared: PreparedNexoLink? = null) {
         Log.i(TAG, "loadOnlinePlayer $link")
         try {
             val mime = when (link.type) {
@@ -1988,7 +2052,7 @@ class CS3IPlayer : IPlayer {
 
                 else -> listOf(
                     // Single sliced list with unset length
-                    MediaItemSlice(getMediaItem(mime, link.url), Long.MIN_VALUE)
+                    MediaItemSlice(prepared?.item ?: getMediaItem(mime, link.url), Long.MIN_VALUE)
                 )
             }
 
@@ -2030,7 +2094,8 @@ class CS3IPlayer : IPlayer {
                 mediaSlices = mediaItems,
                 subSources = subSources,
                 audioSources = audioSources,
-                onlineSource = onlineSourceFactory
+                onlineSource = onlineSourceFactory,
+                preparedCache = prepared?.cache,
             )
         } catch (t: Throwable) {
             Log.e(TAG, "loadOnlinePlayer error", t)

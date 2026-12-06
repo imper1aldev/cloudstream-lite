@@ -47,6 +47,7 @@ import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLandscape
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
+import com.lagradost.cloudstream3.utils.AppUtils.toJsonLiteral
 import com.lagradost.cloudstream3.utils.DataStore.setKey
 import com.lagradost.cloudstream3.utils.Event
 import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showDialog
@@ -57,6 +58,7 @@ import com.lagradost.cloudstream3.utils.UIHelper.hideSystemUI
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
 import com.lagradost.cloudstream3.utils.UIHelper.popCurrentPage
 import com.lagradost.cloudstream3.utils.UIHelper.toPx
+import com.mihon.common.preference.DataPreferenceStore
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
@@ -64,6 +66,14 @@ import java.io.File
 const val SUBTITLE_KEY = "subtitle_settings"
 const val SUBTITLE_AUTO_SELECT_KEY = "subs_auto_select"
 const val SUBTITLE_DOWNLOAD_KEY = "subs_auto_download"
+
+internal fun Context.subtitleSelectionPreference() =
+    DataPreferenceStore(this).getObjectFromString(
+        SUBTITLE_AUTO_SELECT_KEY,
+        SUBTITLE_SELECTION_AUTO,
+        serializer = { normalizeSubtitleSelection(it).toJsonLiteral() },
+        deserializer = ::normalizeSubtitleSelection,
+    )
 
 @Serializable
 enum class SubtitleFont(
@@ -360,9 +370,6 @@ class SubtitlesFragment : BaseDialogFragment<SubtitleSettingsBinding>(
             return getKey<List<String>>(SUBTITLE_DOWNLOAD_KEY) ?: listOf("en")
         }
 
-        fun getAutoSelectLanguageTagIETF(): String {
-            return getKey<String>(SUBTITLE_AUTO_SELECT_KEY) ?: "en"
-        }
     }
 
     private fun onColorSelected(stuff: Pair<Int, Int>) {
@@ -769,12 +776,11 @@ class SubtitlesFragment : BaseDialogFragment<SubtitleSettingsBinding>(
 
             subsAutoSelectLanguage.setFocusableInTv()
             subsAutoSelectLanguage.setOnClickListener { textView ->
+                val selection = textView.context.subtitleSelectionPreference()
                 val languagesTagName =
                     listOf(
-                        Pair(
-                            textView.context.getString(R.string.none),
-                            textView.context.getString(R.string.none)
-                        )
+                        SUBTITLE_SELECTION_AUTO to textView.context.getString(R.string.automatic),
+                        SUBTITLE_SELECTION_NONE to textView.context.getString(R.string.none),
                     ) +
                             languages
                                 .map { Pair(it.IETF_tag, it.nameNextToFlagEmoji()) }
@@ -786,17 +792,17 @@ class SubtitlesFragment : BaseDialogFragment<SubtitleSettingsBinding>(
 
                 activity?.showDialog(
                     langNames,
-                    langTagsIETF.indexOf(getAutoSelectLanguageTagIETF()),
+                    langTagsIETF.indexOf(selection.get()),
                     (textView as TextView).text.toString(),
                     true,
                     dismissCallback
                 ) { index ->
-                    setKey(SUBTITLE_AUTO_SELECT_KEY, langTagsIETF[index])
+                    selection.set(langTagsIETF[index])
                 }
             }
 
             subsAutoSelectLanguage.setOnLongClickListener {
-                setKey(SUBTITLE_AUTO_SELECT_KEY, "en")
+                it.context.subtitleSelectionPreference().set(SUBTITLE_SELECTION_AUTO)
                 showToast(activity, R.string.subs_default_reset_toast, Toast.LENGTH_SHORT)
                 return@setOnLongClickListener true
             }

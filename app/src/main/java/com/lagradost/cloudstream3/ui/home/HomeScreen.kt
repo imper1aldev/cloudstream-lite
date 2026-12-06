@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.ui.home
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -101,8 +103,8 @@ object HomeScreen : Screen {
 
         val apiName by viewModel.apiName.observeAsStateCompat(null)
         val page by viewModel.page.observeAsStateCompat(null)
+        val catalog by viewModel.nexoCatalog.observeAsStateCompat(null)
         val resumeState by viewModel.resumeWatching.observeAsStateCompat(null)
-        val bookmarksState by viewModel.bookmarks.observeAsStateCompat(null)
         val preview by viewModel.preview.observeHeroPreview()
         val composeView = LocalView.current
         val context = LocalContext.current
@@ -111,11 +113,26 @@ object HomeScreen : Screen {
             mutableStateOf(true.takeIf { (viewModel.page.value as? Resource.Success)?.value?.isNotEmpty() == true })
         }
         var section by rememberSaveable { mutableStateOf<String?>(null) }
-        var favorites by remember { mutableStateOf(DataStoreHelper.getAllFavorites()) }
-        DisposableEffect(Unit) {
-            val observer: (Boolean) -> Unit = { favorites = DataStoreHelper.getAllFavorites() }
+        var favorites by remember { mutableStateOf(emptyList<SearchResponse>()) }
+        var libraryRevision by remember { mutableStateOf(0) }
+        var libraryProfile by remember { mutableStateOf(DataStoreHelper.selectedKeyIndex) }
+        DisposableEffect(scope) {
+            val observer: (Boolean) -> Unit = { scope.launch { libraryRevision++ } }
             com.lagradost.cloudstream3.MainActivity.bookmarksUpdatedEvent += observer
-            onDispose { com.lagradost.cloudstream3.MainActivity.bookmarksUpdatedEvent -= observer }
+            com.lagradost.cloudstream3.MainActivity.reloadAccountEvent += observer
+            onDispose {
+                com.lagradost.cloudstream3.MainActivity.bookmarksUpdatedEvent -= observer
+                com.lagradost.cloudstream3.MainActivity.reloadAccountEvent -= observer
+            }
+        }
+        LaunchedEffect(libraryRevision) {
+            val profile = DataStoreHelper.selectedKeyIndex
+            if (libraryProfile != profile) {
+                libraryProfile = profile
+                favorites = emptyList()
+            }
+            val stored = withContext(kotlinx.coroutines.Dispatchers.IO) { DataStoreHelper.getAllFavorites() }
+            if (DataStoreHelper.selectedKeyIndex == profile) favorites = stored
         }
 
         LaunchedEffect(Unit) {
@@ -128,30 +145,13 @@ object HomeScreen : Screen {
             if (providerReady == true) viewModel.loadAndCancel(ALLOWED_PLUGIN_API_NAME, forceReload = false)
         }
 
-        val hero = if (page is Resource.Success && preview?.items.isNullOrEmpty()) {
-            viewModel.heroCandidate()
-        } else {
-            null
-        }
-        var heroBackdrop by remember { mutableStateOf<LoadResponse?>(null) }
-        LaunchedEffect(hero?.url) {
-            heroBackdrop = hero?.url?.let { url ->
-                when (val result = viewModel.loadHeroBackdrop(url)) {
-                    is Resource.Success -> result.value
-                    else -> null
-                }
-            }
-        }
-        val heroUi = hero?.let { candidate ->
+        val heroUi = viewModel.heroCandidate()?.let { candidate ->
+            val details = preview?.items?.firstOrNull { it.url == candidate.url }
             HeroUi(
                 key = candidate.url,
-                title = heroBackdrop?.name?.takeIf { it.isNotBlank() } ?: candidate.name,
-                imageUrl = heroBackdrop?.backgroundPosterUrl
-                    ?: heroBackdrop?.posterUrl
-                    ?: candidate.posterUrl,
-                metadata = heroBackdrop?.tags
-                    ?.joinToString(" • ")
-                    ?.takeIf { it.isNotBlank() },
+                title = candidate.name,
+                imageUrl = details?.backgroundPosterUrl ?: details?.posterUrl ?: candidate.posterUrl,
+                metadata = details?.tags?.take(3)?.joinToString(" • "),
                 onDetail = { loadResult(candidate.url, candidate.apiName, candidate.name) },
             )
         }
@@ -165,7 +165,7 @@ object HomeScreen : Screen {
                 viewModel.loadMoreHomeScrollResponses()
             }
         }
-        val heroes = preview?.items.orEmpty().take(5).map { response ->
+        val heroes = (listOfNotNull(heroUi) + preview?.items.orEmpty().map { response ->
             HeroUi(
                 key = response.url,
                 title = response.name,
@@ -173,7 +173,7 @@ object HomeScreen : Screen {
                 metadata = response.tags?.take(3)?.joinToString(" • "),
                 onDetail = { loadResult(response.url, response.apiName, response.name) },
             )
-        }.ifEmpty { listOfNotNull(heroUi) }
+        }).distinctBy { it.key }.take(5)
 
         val detailsLabel = stringResource(R.string.lite_hero_details)
         val deleteLabel = stringResource(R.string.delete)
@@ -183,6 +183,7 @@ object HomeScreen : Screen {
                 false -> Resource.Failure(false, "Provider unavailable")
                 true -> page
             },
+            catalog = catalog.takeIf { providerReady == true },
             heroes = heroes,
             resume = resumeState.orEmpty(),
             bookmarks = favorites,
@@ -213,25 +214,25 @@ object HomeScreen : Screen {
                 )
             },
             onProviderLoadMore = { name -> viewModel.expand(name) },
+            onSectionRetry = { name -> viewModel.retryNexoHomeSection(name) },
             onRetry = {
                 scope.launch {
-                providerReady = null
-                providerReady = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    (com.lagradost.cloudstream3.CommonActivity.activity ?: context as? android.app.Activity)?.let { ensureAllowedProvider(it) } ?: false
-                }
-                viewModel.loadAndCancel(
-                    ALLOWED_PLUGIN_API_NAME,
-                    forceReload = true,
-                    fromUI = true,
-                )
+                    providerReady = null
+                    providerReady = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        (com.lagradost.cloudstream3.CommonActivity.activity ?: context as? android.app.Activity)?.let { ensureAllowedProvider(it) } ?: false
+                    }
+                    if (providerReady == true) viewModel.loadAndCancel(ALLOWED_PLUGIN_API_NAME, forceReload = true, fromUI = true)
                 }
             },
         )
         section?.let { name ->
             val loadedRows = (page as? Resource.Success)?.value
             val row = loadedRows?.get(name)
+            val sectionLoading = catalog?.sections?.any {
+                it.name == name && it.state == NexoHomeSectionState.Loading
+            } == true
             key(name) {
-                if (loadedRows != null && row?.list?.list.isNullOrEmpty()) {
+                if (loadedRows != null && row?.list?.list.isNullOrEmpty() && !sectionLoading) {
                     LaunchedEffect(name) { section = null }
                 }
                 SectionSheet(name, row, onDismiss = { section = null }, onLoadMore = { viewModel.expand(name) })
@@ -322,6 +323,7 @@ object HomeScreen : Screen {
     @Composable
     private fun HomeContent(
         page: Resource<Map<String, HomeViewModel.ExpandableHomepageList>>?,
+        catalog: NexoHomeCatalog?,
         heroes: List<HeroUi>,
         resume: List<SearchResponse>,
         bookmarks: List<SearchResponse>,
@@ -329,12 +331,18 @@ object HomeScreen : Screen {
         onBookmarkClick: (SearchResponse) -> Unit,
         onProviderClick: (SearchResponse) -> Unit,
         onProviderLoadMore: (String) -> Unit,
+        onSectionRetry: (String) -> Unit,
         onSectionClick: (String) -> Unit,
         onResumeLongClick: (SearchResponse) -> Unit,
         onRetry: () -> Unit,
     ) {
         val metrics = rememberHomeMetrics()
         val context = LocalContext.current
+        val state = rememberLazyListState()
+        val rows = (page as? Resource.Success)?.value.orEmpty()
+        val sections = catalog?.sections ?: rows.keys.map { NexoHomeSection(it, NexoHomeSectionState.Ready) }
+        val preparing = catalog == null && (page == null || page is Resource.Loading)
+        val pending = preparing || sections.any { it.state == NexoHomeSectionState.Loading }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -343,141 +351,124 @@ object HomeScreen : Screen {
             val view = LocalView.current
             LiteHeader(stringResource(R.string.app_name), { openLiteSearch(view) })
 
-            val current = page
-            when (current) {
-                null, is Resource.Loading -> LiteHomeLoading(metrics)
-                is Resource.Failure -> {
-                    // Legacy parity (HomeFragment.kt:906-910): distinguish a real
-                    // offline case from a provider failure and never surface the raw
-                    // errorString / stack trace to the user.
-                    val offline = !LocalContext.current.isNetworkAvailable()
-                    LiteErrorState(
-                        message = stringResource(
-                            if (offline) R.string.no_internet_connection else R.string.error
-                        ),
-                        onRetry = onRetry,
-                    )
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                state = state,
+                contentPadding = PaddingValues(vertical = LiteSpacing.rowSpacing),
+                verticalArrangement = Arrangement.spacedBy(LiteSpacing.rowSpacing),
+            ) {
+                if (heroes.isNotEmpty()) {
+                    item(key = "lite_hero") {
+                        LiteHeroCarousel(
+                            items = heroes.map { LiteHeroItem(it.key, it.title, it.imageUrl, it.metadata) },
+                            onDetail = { selected -> heroes.firstOrNull { it.key == selected.key }?.onDetail?.invoke() },
+                            fixedHeight = metrics.heroHeight,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                } else if (pending) {
+                    item(key = "lite_hero") {
+                        LiteSkeleton(Modifier.fillMaxWidth().height(metrics.heroHeight),
+                            shape = androidx.compose.ui.graphics.RectangleShape)
+                    }
                 }
-
-                is Resource.Success -> {
-                    // Partial state: this per-row guard hides empty/failed rows while
-                    // the rows that loaded render normally (one bad row never blocks
-                    // the screen). Row-level retry lives in the T3.4 pagination path.
-                    val rows = current.value.entries.filter { it.value.list.list.isNotEmpty() }
-                    if (rows.isEmpty() && resume.isEmpty() && bookmarks.isEmpty()) {
-                        LiteEmptyState(title = stringResource(R.string.no_data))
-                    } else {
-                        LazyColumn(
-                            contentPadding = PaddingValues(vertical = LiteSpacing.rowSpacing),
-                            verticalArrangement = Arrangement.spacedBy(LiteSpacing.rowSpacing),
-                        ) {
-                            if (heroes.isNotEmpty()) {
-                                item(key = "lite_hero") {
-                                    LiteHeroCarousel(
-                                        items = heroes.map { LiteHeroItem(it.key, it.title, it.imageUrl, it.metadata) },
-                                        onDetail = { selected -> heroes.firstOrNull { it.key == selected.key }?.onDetail?.invoke() },
-                                        fixedHeight = metrics.heroHeight,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                            }
-                            if (resume.isNotEmpty()) {
-                                item(key = "lite_continue_watching") {
-                                    LiteRow(
-                                        title = stringResource(R.string.continue_watching),
-                                        items = resume,
-                                        key = { it.url },
-                                    ) { card ->
-                                        LiteLandscapeCard(
-                                            imageUrl = card.posterUrl,
-                                            title = card.name,
-                                            subtitle = (card as? DataStoreHelper.ResumeWatchingResult)?.let {
-                                                if ((it.episode ?: 0) > 0) context.getNameFull(null, it.episode, it.season) else null
-                                            },
-                                            progress = resumeProgress(card),
-                                            modifier = Modifier.width(metrics.landscapeWidth),
-                                            onClick = { onResumeClick(card) },
-                                            onLongClick = { onResumeLongClick(card) },
-                                        )
-                                    }
-                                }
-                            }
-                            if (bookmarks.isNotEmpty()) {
-                                item(key = "lite_bookmarks") {
-                                    LiteRow(
-                                        title = stringResource(R.string.favorites_list_name),
-                                        items = bookmarks,
-                                        key = { it.url },
-                                    ) { card ->
-                                        LitePosterCard(
-                                            imageUrl = card.posterUrl,
-                                            contentDescription = card.name,
-                                            modifier = Modifier.width(metrics.posterWidth),
-                                            onClick = { onBookmarkClick(card) },
-                                        )
-                                    }
-                                }
-                            }
-                            items(rows, key = { it.key }) { (name, expand) ->
-                                LiteRow(
-                                    title = name,
-                                    items = expand.list.list,
-                                    key = { it.url },
-                                    onTitleClick = { onSectionClick(name) },
-                                    loading = expand.loading,
-                                    error = expand.error,
-                                    pageKey = expand.currentPage,
-                                    onLoadMore = if (expand.hasNext) {
-                                        { onProviderLoadMore(name) }
-                                    } else null,
-                                ) { item ->
-                                    LitePosterCard(
-                                        imageUrl = item.posterUrl,
-                                        contentDescription = item.name,
-                                        modifier = Modifier.width(metrics.posterWidth),
-                                        onClick = { onProviderClick(item) },
-                                    )
-                                }
-                            }
+                if (resume.isNotEmpty()) {
+                    item(key = "lite_continue_watching") {
+                        LiteRow(
+                            title = stringResource(R.string.continue_watching),
+                            items = resume,
+                            key = { it.url },
+                        ) { card ->
+                            LiteLandscapeCard(
+                                imageUrl = card.posterUrl,
+                                title = card.name,
+                                subtitle = (card as? DataStoreHelper.ResumeWatchingResult)?.let {
+                                    if ((it.episode ?: 0) > 0) context.getNameFull(null, it.episode, it.season) else null
+                                },
+                                progress = resumeProgress(card),
+                                modifier = Modifier.width(metrics.landscapeWidth),
+                                onClick = { onResumeClick(card) },
+                                onLongClick = { onResumeLongClick(card) },
+                            )
                         }
                     }
+                }
+                if (bookmarks.isNotEmpty()) {
+                    item(key = "lite_bookmarks") {
+                        LiteRow(
+                            title = stringResource(R.string.favorites_list_name),
+                            items = bookmarks,
+                            key = { it.url },
+                        ) { card ->
+                            LitePosterCard(
+                                imageUrl = card.posterUrl,
+                                contentDescription = card.name,
+                                modifier = Modifier.width(metrics.posterWidth),
+                                onClick = { onBookmarkClick(card) },
+                            )
+                        }
+                    }
+                }
+                if (preparing) {
+                    items(3, key = { "home-loading-$it" }) { LiteHomeRowSkeleton(metrics, null) }
+                }
+                items(sections.filter { it.state != NexoHomeSectionState.Empty }, key = { "home-section-${it.name}" }) { (name, status) ->
+                    val expand = rows[name]
+                    when {
+                        status == NexoHomeSectionState.Failed -> LiteErrorState(
+                            message = name,
+                            onRetry = { onSectionRetry(name) },
+                        )
+                        status == NexoHomeSectionState.Loading || expand == null -> LiteHomeRowSkeleton(metrics, name)
+                        expand.list.list.isNotEmpty() -> LiteRow(
+                            title = name,
+                            items = expand.list.list,
+                            key = { it.url },
+                            onTitleClick = { onSectionClick(name) },
+                            loading = expand.loading,
+                            error = expand.error,
+                            pageKey = expand.currentPage,
+                            onLoadMore = if (expand.hasNext) {
+                                { onProviderLoadMore(name) }
+                            } else null,
+                        ) { item ->
+                            LitePosterCard(
+                                imageUrl = item.posterUrl,
+                                contentDescription = item.name,
+                                modifier = Modifier.width(metrics.posterWidth),
+                                onClick = { onProviderClick(item) },
+                            )
+                        }
+                    }
+                }
+                if (page is Resource.Failure && catalog == null) {
+                    item(key = "home-catalog-error") {
+                        LiteErrorState(
+                            message = stringResource(if (context.isNetworkAvailable()) R.string.error else R.string.no_internet_connection),
+                            onRetry = onRetry,
+                        )
+                    }
+                } else if (!pending && heroes.isEmpty() && resume.isEmpty() && bookmarks.isEmpty() &&
+                    sections.none { it.state == NexoHomeSectionState.Ready || it.state == NexoHomeSectionState.Failed }
+                ) {
+                    item(key = "home-empty") { LiteEmptyState(title = stringResource(R.string.no_data)) }
                 }
             }
         }
     }
 
-    /** Three skeleton rows while the homepage loads (no layout jank on arrival). */
     @Composable
-    private fun LiteHomeLoading(metrics: HomeMetrics) {
+    private fun LiteHomeRowSkeleton(metrics: HomeMetrics, title: String?) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = LiteSpacing.rowSpacing),
-            verticalArrangement = Arrangement.spacedBy(LiteSpacing.rowSpacing),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = metrics.screenPadding),
+            verticalArrangement = Arrangement.spacedBy(LiteSpacing.small),
         ) {
-            LiteSkeleton(Modifier.fillMaxWidth().height(metrics.heroHeight), shape = androidx.compose.ui.graphics.RectangleShape)
-            repeat(3) {
-                Column(verticalArrangement = Arrangement.spacedBy(LiteSpacing.small)) {
-                    LiteSkeleton(
-                        modifier = Modifier
-                            .padding(horizontal = metrics.screenPadding)
-                            .width(140.dp)
-                            .height(LiteSpacing.rowTitleHeight),
-                        shape = LiteRadii.buttonShape,
-                    )
-                    Row(
-                        modifier = Modifier.padding(horizontal = metrics.screenPadding),
-                        horizontalArrangement = Arrangement.spacedBy(LiteSpacing.gridGap),
-                    ) {
-                        repeat(5) {
-                            LiteSkeleton(
-                                modifier = Modifier
-                                    .width(metrics.posterWidth)
-                                    .aspectRatio(2f / 3f)
-                            )
-                        }
-                    }
-                }
+            if (title == null) LiteSkeleton(Modifier.width(140.dp).height(LiteSpacing.rowTitleHeight), LiteRadii.buttonShape)
+            else Box(Modifier.height(LiteSpacing.rowTitleHeight), contentAlignment = androidx.compose.ui.Alignment.CenterStart) {
+                Text(title, style = LiteType.rowTitle, color = LiteColors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(LiteSpacing.gridGap)) {
+                repeat(5) { LiteSkeleton(Modifier.width(metrics.posterWidth).aspectRatio(2f / 3f)) }
             }
         }
     }

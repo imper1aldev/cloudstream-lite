@@ -1,5 +1,8 @@
 package com.lagradost.cloudstream3
 
+import android.os.Build
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.KeyEvent
 import android.view.View
 import android.widget.EditText
@@ -17,14 +20,33 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 
 class NexoSearchHistoryTest {
     private val latest = SearchHistoryItem(2, "History fixture latest", emptyList(), "latest")
     private val earlier = SearchHistoryItem(1, "History fixture earlier", emptyList(), "earlier")
 
-    private fun inSearch(layout: Int, test: (ActivityScenario<MainActivity>, NexoTvTestEnvironment, String) -> Unit) {
-        NexoTvTestEnvironment(layout = layout).use { env ->
+    private class Provider : MainAPI() {
+        override var name = "NexoStream"
+        override var mainUrl = "https://nexo-search-history.invalid"
+        val requests = CopyOnWriteArrayList<String>()
+        override suspend fun search(query: String, page: Int): SearchResponseList {
+            requests += query
+            return newSearchResponseList(
+                listOf(newMovieSearchResponse("Result for $query", "$mainUrl/${query.hashCode()}", TvType.Movie)),
+                false,
+            )
+        }
+    }
+
+    private fun inSearch(
+        layout: Int,
+        provider: MainAPI? = null,
+        test: (ActivityScenario<MainActivity>, NexoTvTestEnvironment, String) -> Unit,
+    ) {
+        NexoTvTestEnvironment(provider, layout).use { env ->
             val folder = "${DataStoreHelper.currentAccount}/$SEARCH_HISTORY_KEY"
             setKey(folder, latest.key, latest)
             setKey(folder, earlier.key, earlier)
@@ -35,6 +57,47 @@ class NexoSearchHistoryTest {
                 }
                 test(scenario, env, folder)
             }
+        }
+    }
+
+    @Test fun mobilePreviewOnlyRecordsAfterSearchActionAndReusesResults() {
+        assumeTrue(Build.VERSION.SDK_INT >= 30)
+        val provider = Provider()
+        inSearch(0, provider) { _, env, folder ->
+            fun nodes(): List<AccessibilityNodeInfo> {
+                val automation = env.instrumentation.uiAutomation
+                if (Build.VERSION.SDK_INT >= 33) automation.clearCache()
+                return LiteUiAutomation.nodes(automation.rootInActiveWindow).filter { it.isVisibleToUser }
+            }
+            fun enterText(text: String) {
+                LiteUiAutomation.waitFor { nodes().any { it.isEditable } }
+                val field = nodes().first { it.isEditable }
+                val value = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, value))
+            }
+            fun showsResult(text: String) = nodes().any {
+                (it.text ?: it.contentDescription)?.contains("Result for $text") == true
+            }
+            val query = "confirmed mobile fixture"
+            val key = query.hashCode().toString()
+            enterText(query)
+            LiteUiAutomation.waitFor { showsResult(query) }
+            assertNull(getKey<SearchHistoryItem>(folder, key))
+            val field = nodes().first { it.isEditable }
+            assertTrue(field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
+            LiteUiAutomation.waitFor { getKey<SearchHistoryItem>(folder, key)?.searchText == query }
+            assertEquals(listOf(query), provider.requests.toList())
+
+            enterText("")
+            LiteUiAutomation.clickLabel(earlier.searchText)
+            LiteUiAutomation.waitFor {
+                (getKey<SearchHistoryItem>(folder, earlier.key)?.searchedAt ?: 0) > earlier.searchedAt &&
+                    showsResult(earlier.searchText)
+            }
+            assertEquals(3, getKeys(folder)?.size)
+            assertEquals(listOf(query, earlier.searchText), provider.requests.toList())
         }
     }
 

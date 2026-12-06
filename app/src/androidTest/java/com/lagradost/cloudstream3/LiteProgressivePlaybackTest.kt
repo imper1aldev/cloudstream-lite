@@ -100,8 +100,9 @@ class LiteProgressivePlaybackTest {
             idle()
         }
         fun idle() { instrumentation.waitForIdleSync() }
-        fun emit(lang: String, index: Int = 0, quality: Int = 1080, server: String = "Server", url: String? = null) {
-            val link = runBlocking { newExtractorLink("Fixture", "[Fixture][$lang] $server", url ?: "https://fixture.invalid/$lang/$quality/$server", ExtractorLinkType.VIDEO) { this.quality = quality } }
+        fun emit(lang: String, index: Int = 0, quality: Int = 1080, server: String = "Server", url: String? = null,
+                 type: ExtractorLinkType = ExtractorLinkType.VIDEO) {
+            val link = runBlocking { newExtractorLink("Fixture", "[Fixture][$lang] $server", url ?: "https://fixture.invalid/$lang/$quality/$server", type) { this.quality = quality } }
             generator.callbacks[index](link to null)
             idle()
         }
@@ -145,29 +146,31 @@ class LiteProgressivePlaybackTest {
             assertEquals(1, f.loads.size)
         } }
     }
-    @Test fun completionUpgradesOnceAndPreservesEpisodePositionAndPlayState() = Fixture().use { f ->
+    @Test fun completionUpgradesTheSameAudioExactlyOnce() = Fixture().use { f ->
         f.emit("LAT", quality = 720, server = "Early")
         f.emit("LAT", quality = 1080, server = "Better")
         assertEquals(1, f.loads.size)
         f.finish()
         assertEquals(listOf(Load("[Fixture][LAT] Early", false), Load("[Fixture][LAT] Better", true)), f.loads.toList())
-        assertNull("Native same-episode position must be retained", f.playArguments.last()[4])
-        assertEquals("Paused playback must stay paused", false, f.playArguments.last()[7])
+        assertEquals(2, f.vm.state.links.size)
         f.emit("LAT", quality = 2160, server = "Too late")
-        assertEquals("Final upgrade must only happen once", 2, f.loads.size)
-    }
-    @Test fun completionUpgradeKeepsPlayingWhenPlaybackWasActive() = Fixture().use { f ->
-        f.emit("LAT", quality = 720); f.playing = true
-        f.emit("LAT", quality = 1080); f.finish()
         assertEquals(2, f.loads.size)
-        assertEquals(true, f.playArguments.last()[7])
+    }
+    @Test fun fallbackStartsBeforeExtractionCompletesAndLateSourcesStayAvailable() = Fixture().use { f ->
+        f.emit("ENG")
+        assertTrue(f.loads.isEmpty())
+        f.await(timeoutMs = 5_000) { f.loads.isNotEmpty() }
+        assertTrue(f.vm.state.loading is Resource.Loading)
+        f.emit("LAT"); f.finish()
+        assertEquals(listOf(Load("[Fixture][ENG] Server", false)), f.loads.toList())
+        assertEquals(2, f.vm.state.links.size)
     }
     @Test fun completionDoesNotReloadForAlphabeticalTie() = Fixture().use { f ->
         f.emit("LAT", server = "Zeta"); f.emit("LAT", server = "Alpha"); f.finish()
         assertEquals(1, f.loads.size)
     }
     @Test fun explicitSelectionSuppressesTheFinalUpgrade() = Fixture().use { f ->
-        f.emit("CAST"); f.manual(); f.emit("LAT", quality = 2160); f.finish()
+        f.emit("CAST"); f.manual(); f.emit("CAST", quality = 2160); f.emit("LAT", quality = 2160); f.finish()
         assertEquals(listOf(Load("[Fixture][CAST] Server", false)), f.loads.toList())
     }
     @Test fun startsLatWhileGeneratorIsStillPendingExactlyOnce() = Fixture().use { f ->
