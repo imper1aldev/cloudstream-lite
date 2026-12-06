@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewTreeObserver
 import android.widget.TextView
 import android.widget.LinearLayout
+import androidx.activity.OnBackPressedCallback
 import androidx.mediarouter.app.MediaRouteButton
 import com.google.android.gms.cast.framework.CastButtonFactory
 import com.google.android.gms.cast.framework.CastContext
@@ -31,6 +32,7 @@ import com.lagradost.cloudstream3.ui.result.*
 import com.lagradost.cloudstream3.ui.result.ResultFragment.getStoredData
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
 import com.lagradost.cloudstream3.utils.AppContextUtils.getNameFull
+import com.lagradost.cloudstream3.utils.AppContextUtils.isNetworkAvailable
 import java.text.NumberFormat
 import com.lagradost.cloudstream3.utils.ImageLoader.loadImage
 import com.lagradost.cloudstream3.utils.UIHelper.populateChips
@@ -59,7 +61,7 @@ class NexoTvResultFragment : Fragment(R.layout.nexo_tv_result) {
     private var stored: ResultFragment.StoredData? = null
     private val update: (Int?) -> Unit = { model.reloadEpisodes() }
     private val library: (Boolean) -> Unit = { model.refreshFavorite() }
-    private val plugins: (Boolean) -> Unit = { if (!model.hasLoaded()) load(false) }
+    private val plugins: (Boolean) -> Unit = { if (!model.hasLoaded() && !model.isLoadingDetails()) load(false) }
     private val focusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, next ->
         val root = binding?.root
         if (!pendingFocus && isResumed && parentFragmentManager.primaryNavigationFragment === this &&
@@ -112,7 +114,27 @@ class NexoTvResultFragment : Fragment(R.layout.nexo_tv_result) {
                 }
             }
         }
-        stored = getStoredData() ?: return
+        stored = getStoredData()
+        val data = stored
+        if (data == null) {
+            ui.nexoTvResultSkeleton.isVisible = false
+            ui.nexoTvResultStatus.isVisible = true
+            ui.nexoTvResultMessage.setText(R.string.error)
+            return
+        }
+        val title = data.placeholderTitle()
+        ui.nexoTvResultLoadingTitle.text = title
+        ui.nexoTvResultLoadingTitle.isVisible = title != null
+        ui.nexoTvResultTitlePlaceholder.isVisible = title == null
+        val dispatcher = requireActivity().onBackPressedDispatcher
+        dispatcher.addCallback(viewLifecycleOwner, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (model.isLoadingDetails()) model.cancelDetailsLoading()
+                isEnabled = false
+                dispatcher.onBackPressed()
+                isEnabled = true
+            }
+        })
         ui.root.viewTreeObserver.addOnGlobalFocusChangeListener(focusListener)
         ui.nexoTvResultRetry.setOnClickListener { load(false) }
         ui.nexoTvResultTrailer.setOnClickListener {
@@ -162,6 +184,8 @@ class NexoTvResultFragment : Fragment(R.layout.nexo_tv_result) {
             when (page) {
                 is Resource.Success -> {
                     val data = page.value
+                    ui.nexoTvResultSkeleton.isVisible = false
+                    ui.nexoTvResultScroll.isVisible = true
                     comingSoon = data.comingSoon
                     val cast = data.actors.orEmpty()
                     actors?.submitList(cast)
@@ -203,12 +227,19 @@ class NexoTvResultFragment : Fragment(R.layout.nexo_tv_result) {
                     refreshPlay(); restoreFocus()
                 }
                 is Resource.Failure -> {
+                    ui.nexoTvResultSkeleton.isVisible = false
+                    ui.nexoTvResultScroll.isVisible = false
                     ui.nexoTvResultStatus.isVisible = true
-                    ui.nexoTvResultMessage.text = page.errorString
+                    ui.nexoTvResultMessage.setText(if (requireContext().isNetworkAvailable()) R.string.error else R.string.no_internet_connection)
                     ui.nexoTvResultRetry.isVisible = true
                     if (pendingFocus) ui.nexoTvResultRetry.requestFocus()
                 }
-                else -> { ui.nexoTvResultStatus.isVisible = true; ui.nexoTvResultRetry.isVisible = false }
+                else -> {
+                    ui.nexoTvResultScroll.isVisible = false
+                    ui.nexoTvResultStatus.isVisible = false
+                    ui.nexoTvResultRetry.isVisible = false
+                    ui.nexoTvResultSkeleton.isVisible = true
+                }
             }
         }
         model.trailers.observe(viewLifecycleOwner) { refreshSecondaryActions() }
@@ -273,6 +304,7 @@ class NexoTvResultFragment : Fragment(R.layout.nexo_tv_result) {
     }
     private fun load(autostart: Boolean) {
         val data = stored ?: return
+        if (model.isLoadingDetails()) return
         model.load(activity, data.url, data.apiName, data.showFillers, data.dubStatus, if (autostart) data.start else null)
         // Arguments were consumed by getStoredData. Never keep a second autostart for retry/plugin events.
         stored = data.copy(start = null, restart = false)
@@ -297,10 +329,13 @@ class NexoTvResultFragment : Fragment(R.layout.nexo_tv_result) {
             ui.nexoTvResultResumePercent.text = fraction?.let { NumberFormat.getPercentInstance().format(it) }
             ui.nexoTvResultResumeRemaining.text = progress?.progressLeft?.asString(requireContext())?.replace('\n', ' ')
         }
+        val page = (model.page.value as? Resource.Success)?.value
+        val loadingEpisodes = page?.hasEpisodeList == true && !comingSoon && model.episodes.value is Resource.Loading
+        ui.nexoTvResultEpisodeSkeleton.isVisible = loadingEpisodes
         val hasEpisodes = eps.isNotEmpty() && !comingSoon
         ui.nexoTvResultEpisodes.isVisible = hasEpisodes
-        val episodeStatus = if (hasEpisodes) getString(R.string.episodes) else if (!comingSoon)
-            (model.page.value as? Resource.Success)?.value?.noEpisodesFoundText?.asString(requireContext()) else null
+        val episodeStatus = if (hasEpisodes || loadingEpisodes) getString(R.string.episodes) else if (!comingSoon)
+            page?.noEpisodesFoundText?.asString(requireContext()) else null
         ui.nexoTvResultEpisodeStatus.text = episodeStatus
         ui.nexoTvResultEpisodeStatus.isVisible = !episodeStatus.isNullOrBlank()
         refreshEpisodeControls()

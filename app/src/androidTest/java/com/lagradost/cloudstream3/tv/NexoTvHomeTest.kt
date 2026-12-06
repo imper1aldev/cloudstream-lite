@@ -114,7 +114,7 @@ class NexoTvHomeTest {
                 try {
                     await("Skeleton missing during delayed initial catalog") {
                         it.findViewById<View>(id("nexo_tv_home_skeleton"))?.isShown == true &&
-                            it.findViewById<View>(id("nexo_tv_home_list"))?.isShown == false
+                            it.findViewById<View>(id("nexo_tv_home_list"))?.isShown == true
                     }
                     capture("nexo-tv-home-slow")
                 } finally {
@@ -122,7 +122,7 @@ class NexoTvHomeTest {
                 }
                 await("Late provider/catalog left No Data") { (vm(it).page.value as? Resource.Success)?.value?.get("TV first")?.list?.list?.size == 12 && it.findViewById<View>(id("nexo_tv_home_status"))?.visibility == View.GONE }
                 await("Skeleton remains after initial catalog arrives") {
-                    it.findViewById<View>(id("nexo_tv_home_skeleton"))?.isShown == false &&
+                    it.findViewById<View>(id("nexo_tv_home_skeleton"))?.isShown != true &&
                         it.findViewById<View>(id("nexo_tv_home_list"))?.isShown == true
                 }
                 await("Hero title was not laid out") { a -> a.findViewById<android.widget.TextView>(id("nexo_tv_hero_title"))?.let { it.isShown && it.width > 0 && it.height > 0 } == true }

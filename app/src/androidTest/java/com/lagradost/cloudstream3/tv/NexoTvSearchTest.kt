@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.TextView
 import androidx.core.view.ViewCompat
@@ -12,6 +13,11 @@ import androidx.navigation.fragment.NavHostFragment
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKeys
+import com.lagradost.cloudstream3.ui.search.SEARCH_HISTORY_KEY
+import com.lagradost.cloudstream3.ui.search.SearchHistoryItem
+import com.lagradost.cloudstream3.utils.DataStoreHelper
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -47,6 +53,7 @@ class NexoTvSearchTest {
         ownSearchExists()
         val provider=Provider()
         NexoTvTestEnvironment(provider).use { env -> ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val historyFolder = "${DataStoreHelper.currentAccount}/$SEARCH_HISTORY_KEY"
             fun nav(a:MainActivity)=(a.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment).navController
             env.await(scenario,"Home not ready") { it.findViewById<RecyclerView>(env.id("nexo_tv_home_list"))?.adapter?.itemCount?.let { n -> n>0 }==true }
             scenario.onActivity { nav(it).navigate(R.id.navigation_search) }
@@ -74,8 +81,31 @@ class NexoTvSearchTest {
             scenario.recreate()
             env.await(scenario,"Search recreation lost query/selection") { it.currentFocus?.contentDescription=="new 31" && it.findViewById<EditText>(env.id("nexo_tv_search_input"))?.text?.toString()=="new" }
             assertEquals(calls,provider.requests.size)
+            assertTrue("Preview, retry, opening Details and recreation wrote history", getKeys(historyFolder).isNullOrEmpty())
+
+            query("slow")
+            env.await(scenario, "The preview to confirm did not start") { provider.requests.count { it == "slow/1" } == 2 }
+            scenario.onActivity { it.findViewById<EditText>(R.id.nexo_tv_search_input).onEditorAction(EditorInfo.IME_ACTION_SEARCH) }
+            val key = "slow".hashCode().toString()
+            env.await(scenario, "IME Search did not record the confirmed query") {
+                getKey<SearchHistoryItem>(historyFolder, key)?.searchText == "slow"
+            }
+            env.await(scenario, "The already-running preview did not display the confirmed query") {
+                it.findViewById<RecyclerView>(R.id.nexo_tv_search_grid)?.adapter?.itemCount?.let { n -> n > 0 } == true
+            }
+            assertEquals("IME Search restarted the in-flight first page", 2, provider.requests.count { it == "slow/1" })
+            val firstConfirmation = checkNotNull(getKey<SearchHistoryItem>(historyFolder, key))
             query("")
             env.await(scenario,"History missing") { it.findViewById<RecyclerView>(env.id("nexo_tv_search_history"))?.adapter?.itemCount?.let { n -> n>0 }==true }
+            env.await(scenario, "Could not focus the confirmed entry") {
+                val history = it.findViewById<RecyclerView>(R.id.nexo_tv_search_history)
+                history.findViewHolderForAdapterPosition(0)?.itemView?.findViewWithTag<View>(key)?.requestFocus() == true
+            }
+            env.key(KeyEvent.KEYCODE_DPAD_CENTER)
+            env.await(scenario, "Selecting the recent query did not record it again") {
+                (getKey<SearchHistoryItem>(historyFolder, key)?.searchedAt ?: 0) > firstConfirmation.searchedAt
+            }
+            assertEquals(1, getKeys(historyFolder)?.size)
             scenario.onActivity { it.findViewById<View>(env.id("nexo_tv_search_back")).performClick() }
             env.await(scenario,"Search exit failed") { nav(it).currentDestination?.id==R.id.navigation_home }
         } }

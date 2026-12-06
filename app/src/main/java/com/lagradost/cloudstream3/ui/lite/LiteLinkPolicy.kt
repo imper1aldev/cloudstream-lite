@@ -105,16 +105,17 @@ private fun liteQualityRank(quality: Int?): Int = when (quality) {
     else -> quality.coerceAtLeast(-1)
 }
 
-/** Upgrade for an objective preference, never for an alphabetical server tie. */
-fun chooseLiteUpgrade(candidates: List<LiteCandidate>, currentId: String): String? {
-    val eligible = candidates.filterNot { it.failed }
-    val current = eligible.firstOrNull { it.id == currentId } ?: return null
+/** Prefer an objective improvement within the current, identified audio language. */
+internal fun chooseLiteUpgrade(candidates: List<LiteCandidate>, currentId: String): String? {
+    val current = candidates.firstOrNull { it.id == currentId && !it.failed } ?: return null
+    val audio = current.info.audioCode ?: return null
+    val eligible = candidates.filter { !it.failed && it.info.audioCode == audio }
     val best = rankLiteLinks(eligible).firstOrNull() ?: return null
     if (best.id == current.id) return null
-    fun group(candidate: LiteCandidate) = Triple(liteAudioPriority(candidate.info.audioCode),
-        candidate.degraded, liteQualityRank(candidate.quality))
-    if (group(best) != group(current)) return best.id
-    val comparable = eligible.filter { group(it) == group(current) }.all { it.startupMs != null }
+    fun group(candidate: LiteCandidate) = candidate.degraded to liteQualityRank(candidate.quality)
+    val currentGroup = group(current)
+    if (group(best) != currentGroup) return best.id
+    val comparable = eligible.filter { group(it) == currentGroup }.all { it.startupMs != null }
     return best.id.takeIf { comparable && best.startupMs!! < current.startupMs!! }
 }
 

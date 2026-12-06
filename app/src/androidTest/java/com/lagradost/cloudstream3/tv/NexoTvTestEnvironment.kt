@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.tv
 
+import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.preference.PreferenceManager
@@ -53,6 +54,14 @@ internal class NexoTvTestEnvironment(private val provider: MainAPI? = null, layo
     }
     fun id(name: String) = context.resources.getIdentifier(name,"id",context.packageName)
     fun key(code: Int) = instrumentation.sendKeyDownUpSync(code)
+    fun capture(name: String) {
+        instrumentation.uiAutomation.takeScreenshot()?.let { bitmap ->
+            java.io.File(context.getExternalFilesDir(null), "$name.png").outputStream().use { file ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, file)
+            }
+            bitmap.recycle()
+        }
+    }
     fun await(scenario: ActivityScenario<MainActivity>, description: String, condition: (MainActivity) -> Boolean) {
         val deadline = SystemClock.elapsedRealtime()+15_000
         while (SystemClock.elapsedRealtime()<deadline) {

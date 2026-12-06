@@ -18,6 +18,7 @@ import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.debugAssert
 import com.lagradost.cloudstream3.mvvm.debugWarning
 import com.lagradost.cloudstream3.mvvm.launchSafe
+import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
@@ -103,10 +104,39 @@ class SearchViewModel : ViewModel() {
         ignoreSettings: Boolean = false,
         isQuickSearch: Boolean = false,
     ) {
+        replaceSearch(query, providersActive, ignoreSettings, isQuickSearch, currentAccount.takeUnless { isQuickSearch })
+    }
+
+    internal fun previewNexoSearch(query: String) {
+        val text = query.trim()
+        if (text.length < 2) return
+        if (lastQuery == text && (onGoingSearch?.isActive == true || _searchResponse.value !is Resource.Failure)) return
+        reloadRepos()
+        replaceSearch(text, setOf(ALLOWED_PLUGIN_API_NAME), ignoreSettings = false, isQuickSearch = false, historyAccount = null)
+    }
+
+    internal fun confirmNexoSearch(query: String, historyKey: String? = null) {
+        val text = query.trim()
+        if (text.length < 2) return
+        val item = searchHistoryItem(text, historyKey ?: text.hashCode().toString())
+        updateStoredHistory(currentAccount) { folder -> setKey(folder, item.key, item) }
+        previewNexoSearch(text)
+    }
+
+    private fun replaceSearch(
+        query: String,
+        providersActive: Set<String>,
+        ignoreSettings: Boolean,
+        isQuickSearch: Boolean,
+        historyAccount: String?,
+    ) {
         currentSearchIndex++
         onGoingSearch?.cancel()
-        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch, currentAccount)
+        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch, historyAccount)
     }
+
+    private fun searchHistoryItem(query: String, key: String) =
+        SearchHistoryItem(searchedAt = System.currentTimeMillis(), searchText = query, type = emptyList(), key = key)
 
     fun updateHistory() = updateStoredHistory(currentAccount) {}
 
@@ -263,7 +293,7 @@ class SearchViewModel : ViewModel() {
         providersActive: Set<String>,
         ignoreSettings: Boolean,
         isQuickSearch: Boolean,
-        account: String,
+        historyAccount: String?,
     ) =
         viewModelScope.launchSafe {
             val currentIndex = currentSearchIndex
@@ -272,53 +302,41 @@ class SearchViewModel : ViewModel() {
                 return@launchSafe
             }
 
-            if (!isQuickSearch) {
+            if (historyAccount != null) {
                 searchHistoryLock.withLock {
-                    if (account != currentAccount) return@withLock
+                    if (historyAccount != currentAccount) return@withLock
                     val key = query.hashCode().toString()
-                    setKey(
-                        "$account/$SEARCH_HISTORY_KEY",
-                        key,
-                        SearchHistoryItem(
-                            searchedAt = System.currentTimeMillis(),
-                            searchText = query,
-                            type = emptyList(), // TODO implement tv type
-                            key = key,
-                        )
-                    )
+                    setKey("$historyAccount/$SEARCH_HISTORY_KEY", key, searchHistoryItem(query, key))
                 }
             }
 
+            lastQuery = query
             _searchResponse.postValue(Resource.Loading())
             _moreError.postValue(false)
             _moreLoading.postValue(false)
             _currentSearch.postValue(emptyMap())
             expandableSearches.clear()
 
-            lastQuery = query
-
-            withContext(Dispatchers.IO) { // This interrupts UI otherwise
-                repos.filter { a ->
-                    (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch)
-                }.amap { a -> // Parallel
-                    val search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
-                    if (currentSearchIndex != currentIndex) return@amap
-                    if (search is Resource.Success) {
-                        val searchValue = search.value
-                        expandableSearches[a.name] =
-                            ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
-                    }
-
-                    _currentSearch.postValue(expandableSearches)
+            repos.filter { a ->
+                (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch)
+            }.amap { a ->
+                val search = withContext(Dispatchers.IO) {
+                    if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                }
+                if (currentSearchIndex != currentIndex) return@amap
+                if (search is Resource.Success) {
+                    val searchValue = search.value
+                    expandableSearches[a.name] =
+                        ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
                 }
 
-                if (currentSearchIndex != currentIndex) return@withContext // this should prevent rewrite of existing data bug
-
-                _currentSearch.postValue(expandableSearches)
-                val list = bundleSearch(expandableSearches)
-
-                if (expandableSearches.isEmpty()) _searchResponse.postValue(Resource.Failure(false, "Search unavailable"))
-                else _searchResponse.postValue(Resource.Success(list.copy()))
+                _currentSearch.postValue(expandableSearches.toMap())
             }
+
+            if (currentSearchIndex != currentIndex) return@launchSafe
+
+            _currentSearch.postValue(expandableSearches.toMap())
+            if (expandableSearches.isEmpty()) _searchResponse.postValue(Resource.Failure(false, "Search unavailable"))
+            else _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches).copy()))
         }
 }

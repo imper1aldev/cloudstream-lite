@@ -78,16 +78,25 @@ class LiteHomeSectionTest {
                 val settledAction = if (expanded) collapse else expand
                 val deadline = SystemClock.uptimeMillis() + 8_000
                 var nextAttempt = SystemClock.uptimeMillis()
+                var lastBounds: Rect? = null
+                var stableSince = 0L
                 while (SystemClock.uptimeMillis() < deadline) {
                     val pane = sectionPane()
                     val handle = sheetHandle(pane)
-                    if (pane != null && handle != null && viewport(pane) != null) {
-                        if (settledAction in handle.actionList) return
-                        if (action in handle.actionList && SystemClock.uptimeMillis() >= nextAttempt) {
+                    val bounds = pane?.let { viewport(it)?.sheet }
+                    val now = SystemClock.uptimeMillis()
+                    if (handle != null && bounds != null && settledAction in handle.actionList) {
+                        // Actions change before the sheet animation and accessibility bounds settle.
+                        if (bounds != lastBounds) stableSince = now
+                        if (now - stableSince >= 400) return
+                    } else {
+                        stableSince = now
+                        if (handle != null && bounds != null && action in handle.actionList && now >= nextAttempt) {
                             handle.performAction(action.id)
-                            nextAttempt = SystemClock.uptimeMillis() + 700
+                            nextAttempt = now + 700
                         }
                     }
+                    lastBounds = bounds
                     SystemClock.sleep(80)
                 }
                 fail("The section did not reach the requested height (expanded=$expanded, bounds=${viewport()?.sheet})")

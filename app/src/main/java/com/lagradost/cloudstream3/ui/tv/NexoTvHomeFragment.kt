@@ -20,6 +20,7 @@ import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.plugins.ALLOWED_PLUGIN_API_NAME
 import com.lagradost.cloudstream3.plugins.ensureAllowedProvider
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
+import com.lagradost.cloudstream3.ui.home.NexoHomeSectionState
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_PLAY_FILE
 import com.lagradost.cloudstream3.ui.search.SearchClickCallback
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
@@ -44,6 +45,7 @@ class NexoTvHomeFragment : Fragment(R.layout.nexo_tv_home) {
     private var pendingRestore = true
     private var releaseRail: (() -> Unit)? = null
     private var favorites: List<SearchResponse> = emptyList()
+    private var favoritesProfile = DataStoreHelper.selectedKeyIndex
     private var favoritesJob: Job? = null
     private var providerReady: Boolean? = null
     private var preparing: Job? = null
@@ -89,7 +91,9 @@ class NexoTvHomeFragment : Fragment(R.layout.nexo_tv_home) {
             }, { name ->
                 if (parentFragmentManager.findFragmentByTag("nexo-tv-section") == null)
                     NexoTvSectionDialog().apply { arguments = Bundle().apply { putString("nexo_tv_section_key", name) } }.show(parentFragmentManager, "nexo-tv-section")
-            }, ::focused, ::advanceHero)
+            }, ::focused, ::advanceHero, { name ->
+                if (name == "@provider") prepareProvider(true) else model.retryNexoHomeSection(name)
+            })
         rows = adapter
         ui.nexoTvHomeList.apply {
             itemAnimator = null
@@ -97,10 +101,16 @@ class NexoTvHomeFragment : Fragment(R.layout.nexo_tv_home) {
             this.adapter = adapter
             layoutManager?.onRestoreInstanceState(masterScroll)
         }
-        ui.nexoTvHomeRetry.setOnClickListener { prepareProvider(true) }
+        ui.nexoTvHomeRetry.setOnClickListener {
+            val single = model.nexoCatalog.value?.sections?.singleOrNull()
+            if (single?.state == NexoHomeSectionState.Failed) model.retryNexoHomeSection(single.name)
+            else prepareProvider(true)
+        }
         model.page.observe(viewLifecycleOwner) { render() }
+        model.nexoCatalog.observe(viewLifecycleOwner) { render() }
         model.resumeWatching.observe(viewLifecycleOwner) { render() }
         model.preview.observe(viewLifecycleOwner) { value ->
+            if (value is Resource.Loading) extraPreviewAttempts = 0
             if (value is Resource.Success && value.value.second.size < 5 && value.value.first && extraPreviewAttempts < 5) {
                 extraPreviewAttempts++; model.loadMoreHomeScrollResponses()
             }
@@ -160,7 +170,15 @@ class NexoTvHomeFragment : Fragment(R.layout.nexo_tv_home) {
         if (view == null) return
         favoritesJob?.cancel()
         favoritesJob = viewLifecycleOwner.lifecycleScope.launch {
-            favorites = withContext(Dispatchers.IO) { DataStoreHelper.getAllFavorites().sortedByDescending { it.favoritesTime } }
+            val profile = DataStoreHelper.selectedKeyIndex
+            if (favoritesProfile != profile) {
+                favoritesProfile = profile
+                favorites = emptyList()
+                render()
+            }
+            val stored = withContext(Dispatchers.IO) { DataStoreHelper.getAllFavorites().sortedByDescending { it.favoritesTime } }
+            if (profile != DataStoreHelper.selectedKeyIndex) return@launch
+            favorites = stored
             render()
         }
     }
@@ -169,10 +187,13 @@ class NexoTvHomeFragment : Fragment(R.layout.nexo_tv_home) {
         val page = model.page.value
         if (page is Resource.Success && APIHolder.getApiFromNameNull(ALLOWED_PLUGIN_API_NAME) != null) providerReady = true
         val catalog = (page as? Resource.Success)?.value.orEmpty()
+        val progress = model.nexoCatalog.value
+        val preparing = progress == null && (providerReady == null || (providerReady == true && (page == null || page is Resource.Loading)))
+        val pending = preparing || progress?.sections?.any { it.state == NexoHomeSectionState.Loading } == true
         val itemsByKey = catalog.values.flatMap { it.list.list }.associateBy { it.tvItemKey }
         val preview = (model.preview.value as? Resource.Success)?.value?.second.orEmpty()
         val selectedHeroKey = heroes.getOrNull(heroIndex)?.item?.tvItemKey ?: anchor?.takeIf { it.sectionKey == "@hero" }?.itemKey
-        heroes = preview.mapNotNull { response ->
+        val enriched = preview.mapNotNull { response ->
             itemsByKey["${response.apiName}\u0000${response.url}"]?.let { TvHero(it, response.backgroundPosterUrl ?: response.posterUrl ?: it.posterUrl, response.plot, response.backgroundPosterUrl == null,
                 listOfNotNull(
                     when (response.type) {
@@ -183,32 +204,55 @@ class NexoTvHomeFragment : Fragment(R.layout.nexo_tv_home) {
                     },
                     response.year?.takeIf { it > 0 }?.toString(),
                     response.tags?.firstOrNull { it.isNotBlank() }).joinToString(" · ")) }
-        }.distinctBy { it.item.tvItemKey }.take(5).ifEmpty { listOfNotNull(model.heroCandidate()?.let { TvHero(it, it.posterUrl, null, true) }) }
+        }
+        val first = model.heroCandidate()?.let { item ->
+            enriched.firstOrNull { it.item.tvItemKey == item.tvItemKey } ?: TvHero(item, item.posterUrl, null, true)
+        }
+        heroes = (listOfNotNull(first) + enriched).distinctBy { it.item.tvItemKey }.take(5)
         heroIndex = heroes.indexOfFirst { it.item.tvItemKey == selectedHeroKey }.takeIf { it >= 0 }
             ?: heroIndex.coerceIn(0, heroes.lastIndex.coerceAtLeast(0))
+        val resume = model.resumeWatching.value.orEmpty()
+        val providerError = progress == null && (providerReady == false || page is Resource.Failure)
+        val singleError = resume.isEmpty() && favorites.isEmpty() &&
+            progress?.sections?.singleOrNull()?.state == NexoHomeSectionState.Failed
         val content = buildList {
             heroes.getOrNull(heroIndex)?.let { add(TvHomeRow("@hero", "", emptyList(), hero = it, heroIndex = heroIndex, heroCount = heroes.size)) }
-            model.resumeWatching.value?.takeIf { it.isNotEmpty() }?.let { add(TvHomeRow("@resume", getString(R.string.continue_watching), it)) }
+            if (heroes.isEmpty() && pending) add(TvHomeRow("@hero", "", emptyList(), placeholder = true))
+            resume.takeIf { it.isNotEmpty() }?.let { add(TvHomeRow("@resume", getString(R.string.continue_watching), it)) }
             favorites.takeIf { it.isNotEmpty() }?.let { add(TvHomeRow("@favorites", getString(R.string.favorites_list_name), it)) }
-            catalog.forEach { (name, data) -> if (data.list.list.isNotEmpty()) add(TvHomeRow(name, name, data.list.list.toList(), true, data.hasNext, data.loading, data.error)) }
+            when {
+                preparing -> repeat(3) { add(TvHomeRow("@loading-$it", "", emptyList(), placeholder = true)) }
+                progress != null -> if (!singleError) progress.sections.forEach { (name, state) ->
+                    val data = catalog[name]
+                    when (state) {
+                        NexoHomeSectionState.Loading -> add(TvHomeRow(name, name, emptyList(), placeholder = true))
+                        NexoHomeSectionState.Failed -> add(TvHomeRow(name, name, emptyList(), retry = true))
+                        NexoHomeSectionState.Ready -> if (data != null) {
+                            add(TvHomeRow(name, name, data.list.list.toList(), true, data.hasNext, data.loading, data.error))
+                        } else add(TvHomeRow(name, name, emptyList(), placeholder = true))
+                        NexoHomeSectionState.Empty -> Unit
+                    }
+                }
+                providerError && (resume.isNotEmpty() || favorites.isNotEmpty()) ->
+                    add(TvHomeRow("@provider", getString(R.string.nexo_tv_home_error), emptyList(), retry = true))
+                else -> catalog.forEach { (name, data) ->
+                    if (data.list.list.isNotEmpty()) add(TvHomeRow(name, name, data.list.list.toList(), true, data.hasNext, data.loading, data.error))
+                }
+            }
         }
-        val loading = providerReady == null || (providerReady == true && (page == null || page is Resource.Loading))
-        val empty = content.isEmpty() || providerReady != true || page is Resource.Failure
+        val empty = content.isEmpty()
         ui.nexoTvHomeStatus.isVisible = empty
         ui.nexoTvHomeList.isVisible = !empty
-        ui.nexoTvHomeSkeleton.isVisible = loading && empty
         ui.nexoTvHomeMessage.setText(when {
-            providerReady == null -> R.string.nexo_tv_home_preparing
-            loading -> R.string.loading
-            providerReady == false || page is Resource.Failure -> R.string.nexo_tv_home_error
+            singleError || providerError -> R.string.nexo_tv_home_error
             else -> R.string.no_data
         })
-        ui.nexoTvHomeRetry.isVisible = !loading
+        ui.nexoTvHomeRetry.isVisible = empty
         rows?.submitList(content) {
             if (binding !== ui) return@submitList
             if (!empty) ui.nexoTvHomeList.post {
                 if (binding === ui && pendingRestore && viewLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) restoreFocus()
-            } else if (!loading && pendingRestore) ui.nexoTvHomeRetry.post {
+            } else if (empty && pendingRestore) ui.nexoTvHomeRetry.post {
                 if (binding !== ui) return@post
                 if (pendingRestore && ui.root.findFocus() == null) ui.nexoTvHomeRetry.requestFocus()
                 bindEntry(ui.nexoTvHomeRetry)

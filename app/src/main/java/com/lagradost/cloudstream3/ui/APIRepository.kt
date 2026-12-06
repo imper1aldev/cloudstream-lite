@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainActivity.Companion.afterPluginsLoadedEvent
+import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
@@ -22,7 +23,13 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 class APIRepository(val api: MainAPI) {
     companion object {
@@ -150,18 +157,45 @@ class APIRepository(val api: MainAPI) {
         delay(delta)
     }
 
+    private suspend fun getHomeSection(page: Int, data: MainPageData): HomePageResponse? =
+        api.getMainPage(page, MainPageRequest(data.name, data.data, data.horizontalImages))
+
+    /** Deliver page one as sections complete, keeping the provider's initial request budget. */
+    internal fun initialHomeSections(indices: List<Int> = mainPage.indices.toList()) = channelFlow {
+        val requests = indices.distinct().mapNotNull { index -> mainPage.getOrNull(index)?.let { index to it } }
+        if (requests.isEmpty()) return@channelFlow
+        api.lastHomepageRequest = unixTimeMS
+        val published = ConcurrentHashMap.newKeySet<Int>()
+        suspend fun publish(index: Int, section: MainPageData) {
+            val result = safeApiCall { getHomeSection(1, section) }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            send(index to result)
+            published.add(index)
+        }
+        withTimeoutOrNull(getTimeout(api.getMainPageTimeoutMs)) {
+            if (api.sequentialMainPage) {
+                requests.forEachIndexed { order, (index, section) ->
+                    if (order > 0) delay(api.sequentialMainPageDelay)
+                    publish(index, section)
+                }
+            } else {
+                coroutineScope {
+                    requests.forEach { (index, section) -> launch { publish(index, section) } }
+                }
+            }
+        }
+        requests.filterNot { it.first in published }.forEach { (index, _) ->
+            send(index to Resource.Failure(false, "Homepage section timed out"))
+        }
+    }
+
     suspend fun getMainPage(page: Int, nameIndex: Int? = null): Resource<List<HomePageResponse?>> {
         return safeApiCall {
             withTimeout(getTimeout(api.getMainPageTimeoutMs)) {
                 api.lastHomepageRequest = unixTimeMS
 
                 nameIndex?.let { api.mainPage.getOrNull(it) }?.let { data ->
-                    listOf(
-                        api.getMainPage(
-                            page,
-                            MainPageRequest(data.name, data.data, data.horizontalImages)
-                        )
-                    )
+                    listOf(getHomeSection(page, data))
                 } ?: run {
                     if (api.sequentialMainPage) {
                         var first = true
@@ -170,19 +204,13 @@ class APIRepository(val api: MainAPI) {
                                 delay(api.sequentialMainPageDelay)
                             first = false
 
-                            api.getMainPage(
-                                page,
-                                MainPageRequest(data.name, data.data, data.horizontalImages)
-                            )
+                            getHomeSection(page, data)
                         }
                     } else {
                         with(CoroutineScope(coroutineContext)) {
                             api.mainPage.map { data ->
                                 async {
-                                    api.getMainPage(
-                                        page,
-                                        MainPageRequest(data.name, data.data, data.horizontalImages)
-                                    )
+                                    getHomeSection(page, data)
                                 }
                             }.map { it.await() }
                         }

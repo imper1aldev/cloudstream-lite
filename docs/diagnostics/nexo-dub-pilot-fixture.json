@@ -1,0 +1,30 @@
+{
+  "tt0120338": {
+    "showType": "movie",
+    "imdbId": "tt0120338",
+    "streamingOptions": {
+      "mx": [{"audios": [{"language": "spa", "region": "MEX"}, {"language": "eng"}, {"language": "spa"}]}],
+      "es": [{"audios": [{"language": "spa", "region": "ESP"}, {"language": "spa", "region": "419"}, {"language": "und"}]}]
+    }
+  },
+  "tt7366338": {
+    "showType": "series",
+    "imdbId": "tt7366338",
+    "streamingOptions": {"mx": [{"audios": [{"language": "spa", "region": "MEX"}]}]},
+    "seasons": [
+      {"title": "Specials", "episodes": [{"title": "Behind the Scenes"}]},
+      {"title": "Miniseries", "episodes": [
+        {"title": "Please Remain Calm"},
+        {"title": "1:23:45", "streamingOptions": {"mx": [{"audios": [{"language": "eng"}]}], "es": [{"audios": []}]}}
+      ]}
+    ]
+  },
+  "tt10048342": {
+    "showType": "series",
+    "imdbId": "tt10048342",
+    "seasons": [
+      {"title": "Season 1", "episodes": [{"title": "Openings"}]},
+      {"title": "Specials", "episodes": [{"title": "Openings"}]}
+    ]
+  }
+}

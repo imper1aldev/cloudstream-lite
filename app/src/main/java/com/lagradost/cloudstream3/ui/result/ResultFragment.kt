@@ -238,7 +238,9 @@ object ResultFragment {
         val start: AutoResume?,
         val playerAction: Int,
         val restart: Boolean,
-    )
+    ) {
+        internal fun placeholderTitle(): String? = name.trim().takeIf { it.isNotEmpty() && it != url && !it.contains("://") }
+    }
 
     fun bindLogo(
         url: String?,

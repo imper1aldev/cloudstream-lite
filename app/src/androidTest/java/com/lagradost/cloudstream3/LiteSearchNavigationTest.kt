@@ -10,11 +10,13 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.navigationrail.NavigationRailView
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKey
 import com.lagradost.cloudstream3.LiteUiAutomation.clickLabel
 import com.lagradost.cloudstream3.LiteUiAutomation.waitFor
 import com.lagradost.cloudstream3.utils.AtomicList
 import com.lagradost.cloudstream3.ui.search.SEARCH_HISTORY_KEY
+import com.lagradost.cloudstream3.ui.search.SearchHistoryItem
 import com.lagradost.cloudstream3.ui.settings.Globals.updateTv
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import org.junit.Assert.*
@@ -63,9 +65,11 @@ class LiteSearchNavigationTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 APIHolder.allProviders.withLock { APIHolder.allProviders.clear();APIHolder.allProviders.add(provider) }
                 APIHolder.apis=AtomicList<MainAPI>(listOf(provider));APIHolder.apiMap=null
+                var searchLabel = ""
+                scenario.onActivity { searchLabel = it.getString(R.string.lite_search_catalog) }
                 // Before the feature this action is absent; bottom-navigation Search cannot satisfy it.
-                waitFor { tree().any { it.contentDescription?.toString()=="Search titles" } }
-                clickLabel("Search titles")
+                waitFor { tree().any { it.contentDescription?.toString() == searchLabel } }
+                clickLabel(searchLabel)
                 scenario.onActivity {
                     val nav=(it.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment).navController
                     assertEquals(R.id.navigation_search,nav.currentDestination?.id)
@@ -105,9 +109,11 @@ class LiteSearchNavigationTest {
                 scenario.recreate()
                 waitFor { tree().any { it.isEditable && it.text?.toString()==query } }
                 scenario.onActivity { assertFalse("Recreation reopened keyboard",ime(it)) }
+                assertNull("Typing, opening a result and returning wrote preview history",
+                    getKey<SearchHistoryItem>("${DataStoreHelper.currentAccount}/$SEARCH_HISTORY_KEY",query.hashCode().toString()))
                 scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-                waitFor { tree().any { it.contentDescription?.toString()=="Search titles" } }
-                clickLabel("Search titles")
+                waitFor { tree().any { it.contentDescription?.toString() == searchLabel } }
+                clickLabel(searchLabel)
                 waitFor { scenario.onActivity { keyboard=ime(it) };keyboard }
                 scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
                 // Exercise the real external search handler, independent of removed menu items.

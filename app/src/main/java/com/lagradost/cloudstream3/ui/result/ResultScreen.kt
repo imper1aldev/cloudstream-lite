@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.ui.result
 import android.content.Intent
 import android.util.Log
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,6 +50,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clip
@@ -57,6 +59,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -155,8 +162,9 @@ object ResultScreen : Screen {
         val viewModel: ResultViewModel2 = viewModel { ResultViewModel2() }
         val syncModel: SyncViewModel = viewModel { SyncViewModel() }
 
-        fun reload() {
+        fun reload(autostart: Boolean = false) {
             val sd = storedData ?: return
+            if (viewModel.isLoadingDetails()) return
             Log.i("T4.1Details", "reload url=${sd.url} api=${sd.apiName}")
             viewModel.load(
                 fragment?.activity,
@@ -164,7 +172,7 @@ object ResultScreen : Screen {
                 sd.apiName,
                 sd.showFillers,
                 sd.dubStatus,
-                sd.start,
+                sd.start.takeIf { autostart },
             )
         }
 
@@ -174,10 +182,24 @@ object ResultScreen : Screen {
                 "T4.1Details",
                 "effect restart=${storedData?.restart} hasLoaded=${viewModel.hasLoaded()}"
             )
-            if (storedData != null && (storedData.restart || !viewModel.hasLoaded())) reload()
+            if (storedData != null && (storedData.restart || !viewModel.hasLoaded())) reload(autostart = true)
         }
 
         val page by viewModel.page.observeAsStateCompat(null)
+        DisposableEffect(fragment, viewModel) {
+            val dispatcher = fragment?.activity?.onBackPressedDispatcher
+            val owner = fragment?.viewLifecycleOwnerLiveData?.value
+            val callback = object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (viewModel.isLoadingDetails()) viewModel.cancelDetailsLoading()
+                    isEnabled = false
+                    dispatcher?.onBackPressed()
+                    isEnabled = true
+                }
+            }
+            if (owner != null) dispatcher?.addCallback(owner, callback)
+            onDispose { callback.remove() }
+        }
         val movie by viewModel.movie.observeAsStateCompat(null)
         val resume by viewModel.resumeWatching.observeAsStateCompat(null)
         val watchStatus by viewModel.watchStatus.observeAsStateCompat(WatchType.NONE)
@@ -255,9 +277,8 @@ object ResultScreen : Screen {
         ) {
             val current = page
             when (current) {
-                null, is Resource.Loading -> Column(Modifier.fillMaxSize()) {
-                    DetailsBackBar { fragment?.activity?.onBackPressedDispatcher?.onBackPressed() }
-                    ResultLoading(Modifier.weight(1f))
+                null, is Resource.Loading -> ResultLoading(storedData?.placeholderTitle()) {
+                    fragment?.activity?.onBackPressedDispatcher?.onBackPressed()
                 }
                 is Resource.Failure -> {
                     val offline = !context.isNetworkAvailable()
@@ -304,6 +325,7 @@ object ResultScreen : Screen {
                         subscribeStatus = subscribeStatus,
                         episodes = (episodesPage as? Resource.Success)?.value ?: lastEpisodes,
                         episodesLoaded = episodesPage is Resource.Success,
+                        episodesLoading = data.hasEpisodeList && episodesPage is Resource.Loading,
                         recommendations = recommendations.orEmpty(),
                         syncedAccounts = synced.orEmpty().filter { it.isSynced && it.hasAccount },
                         seasonSelections = seasonSelections.orEmpty(),
@@ -395,6 +417,7 @@ object ResultScreen : Screen {
         subscribeStatus: Boolean?,
         episodes: List<ResultEpisode>,
         episodesLoaded: Boolean,
+        episodesLoading: Boolean,
         recommendations: List<SearchResponse>,
         syncedAccounts: List<CurrentSynced>,
         seasonSelections: List<Pair<com.lagradost.cloudstream3.utils.UiText?, Int>>,
@@ -566,6 +589,8 @@ object ResultScreen : Screen {
                     )
                 }
                 item { Spacer(Modifier.height(LiteSpacing.screenPadding)) }
+            } else if (!data.comingSoon && episodesLoading) {
+                item(key = "details-episodes-loading") { EpisodePlaceholders() }
             } else if (!data.comingSoon && episodesLoaded && moviePlay == null) {
                 item {
                     LiteEmptyState(
@@ -656,9 +681,7 @@ object ResultScreen : Screen {
         onShare: () -> Unit,
     ) {
         val bp = rememberLiteBreakpoint()
-        val config = LocalConfiguration.current
-        val headerHeight = if (bp.isCompact && !bp.isLandscape) 340.dp
-            else min(config.screenHeightDp * 0.55f, 440f).coerceAtLeast(240f).dp
+        val headerHeight = detailsHeaderHeight()
         val posterWidth = min(140f, (headerHeight.value - 96f) / 1.5f).dp
         Box(
             modifier = Modifier.fillMaxWidth().height(headerHeight),
@@ -1164,20 +1187,60 @@ object ResultScreen : Screen {
     }
 
     @Composable
-    private fun ResultLoading(modifier: Modifier = Modifier) {
-        Column(
-            modifier = modifier
-                .fillMaxSize()
-                .padding(LiteSpacing.screenPadding),
+    private fun detailsHeaderHeight(): androidx.compose.ui.unit.Dp {
+        val bp = rememberLiteBreakpoint()
+        val screenHeight = LocalConfiguration.current.screenHeightDp
+        return if (bp.isCompact && !bp.isLandscape) 340.dp else min(screenHeight * 0.55f, 440f).coerceAtLeast(240f).dp
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Composable
+    private fun ResultLoading(title: String?, onBack: () -> Unit) {
+        val bp = rememberLiteBreakpoint()
+        val headerHeight = detailsHeaderHeight()
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().testTag("nexo_details_skeleton").semantics {
+                testTagsAsResourceId = true
+                progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+            },
             verticalArrangement = Arrangement.spacedBy(LiteSpacing.gridGap),
         ) {
-            LiteSkeleton(
-                modifier = Modifier
-                    .width(140.dp)
-                    .fillMaxWidth(0.2f)
-            )
-            LiteSkeleton(modifier = Modifier.fillMaxWidth(0.6f))
-            LiteSkeleton(modifier = Modifier.fillMaxWidth(0.4f))
+            item {
+                Box(Modifier.fillMaxWidth().height(headerHeight)) {
+                    LiteSkeleton(Modifier.matchParentSize(), androidx.compose.ui.graphics.RectangleShape)
+                    Box(Modifier.matchParentSize().background(LiteGradients.heroScrim))
+                    IconButton(onClick = onBack, modifier = Modifier.padding(LiteSpacing.screenPadding).size(48.dp).liteGlass(CircleShape)) {
+                        Icon(painterResource(R.drawable.ic_baseline_arrow_back_24), stringResource(R.string.go_back), tint = LiteColors.onSurface)
+                    }
+                    Row(
+                        modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(LiteSpacing.screenPadding),
+                        horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.Bottom,
+                    ) {
+                        if (!bp.isCompact) LiteSkeleton(Modifier.width(min(140f, (headerHeight.value - 96f) / 1.5f).dp).aspectRatio(2f / 3f))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(LiteSpacing.small)) {
+                            if (title == null) LiteSkeleton(Modifier.fillMaxWidth(.68f).height(36.dp))
+                            else Text(title, style = LiteType.detailsTitleLarge, color = LiteColors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            LiteSkeleton(Modifier.fillMaxWidth(.46f).height(16.dp))
+                        }
+                    }
+                }
+            }
+            item {
+                Column(Modifier.padding(horizontal = LiteSpacing.screenPadding), verticalArrangement = Arrangement.spacedBy(LiteSpacing.small)) {
+                    LiteSkeleton(Modifier.fillMaxWidth(.56f).height(48.dp), LiteRadii.buttonShape)
+                    Spacer(Modifier.height(LiteSpacing.small))
+                    repeat(2) { LiteSkeleton(Modifier.fillMaxWidth().height(15.dp)) }
+                    LiteSkeleton(Modifier.fillMaxWidth(.63f).height(15.dp))
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun EpisodePlaceholders() {
+        Column(Modifier.fillMaxWidth().padding(horizontal = LiteSpacing.screenPadding), verticalArrangement = Arrangement.spacedBy(LiteSpacing.small)) {
+            LiteSkeleton(Modifier.width(120.dp).height(LiteSpacing.rowTitleHeight))
+            repeat(2) { LiteSkeleton(Modifier.fillMaxWidth().height(84.dp)) }
         }
     }
 }

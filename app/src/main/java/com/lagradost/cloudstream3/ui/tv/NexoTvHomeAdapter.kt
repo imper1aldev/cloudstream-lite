@@ -1,5 +1,8 @@
 package com.lagradost.cloudstream3.ui.tv
 
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.os.Parcelable
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -25,7 +28,8 @@ import com.lagradost.cloudstream3.utils.getImageFromDrawable
 internal data class TvHero(val item: SearchResponse, val image: String?, val plot: String?, val portrait: Boolean, val metadata: String = "")
 internal data class TvHomeRow(val key: String, val title: String, val items: List<SearchResponse>,
     val expandable: Boolean = false, val hasNext: Boolean = false, val loading: Boolean = false,
-    val error: Boolean = false, val hero: TvHero? = null, val heroIndex: Int = 0, val heroCount: Int = 0)
+    val error: Boolean = false, val hero: TvHero? = null, val heroIndex: Int = 0, val heroCount: Int = 0,
+    val placeholder: Boolean = false, val retry: Boolean = false)
 
 /** Only presentation state is stored here; pages and actions belong to HomeViewModel. */
 internal class NexoTvHomeAdapter(
@@ -36,28 +40,58 @@ internal class NexoTvHomeAdapter(
     private val section: (String) -> Unit,
     private val focused: (TvFocusAnchor, View) -> Unit,
     private val advanceHero: (Int) -> Boolean,
+    private val retrySection: (String) -> Unit = {},
 ) : ListAdapter<TvHomeRow, RecyclerView.ViewHolder>(object : DiffUtil.ItemCallback<TvHomeRow>() {
     override fun areItemsTheSame(old: TvHomeRow, new: TvHomeRow) = old.key == new.key
     override fun areContentsTheSame(old: TvHomeRow, new: TvHomeRow) = old == new
 }) {
     private var master: RecyclerView? = null
-    override fun getItemViewType(position: Int) = if (getItem(position).hero != null) 1 else 0
+    override fun getItemViewType(position: Int): Int = with(getItem(position)) {
+        when {
+            placeholder && key == "@hero" -> 2
+            placeholder -> 3
+            retry -> 4
+            hero != null -> 1
+            else -> 0
+        }
+    }
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) { master = recyclerView }
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) { master = null }
     override fun onCreateViewHolder(parent: ViewGroup, type: Int): RecyclerView.ViewHolder {
+        if (type == 2 || type == 3) {
+            val hero = type == 2
+            val density = parent.resources.displayMetrics.density
+            val view = if (hero) LayoutInflater.from(parent.context).inflate(R.layout.nexo_tv_hero_placeholder, parent, false)
+                else TvHomePlaceholder(parent.context)
+            view.apply {
+                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    if (hero) ((parent.height.takeIf { it > 0 } ?: parent.resources.displayMetrics.heightPixels) * .56f).toInt()
+                    else parent.resources.getDimensionPixelSize(R.dimen.nexo_tv_home_row_height) + (54 * density).toInt())
+            }
+            return object : RecyclerView.ViewHolder(view) {}
+        }
         val view = LayoutInflater.from(parent.context).inflate(if (type == 1) R.layout.nexo_tv_hero else R.layout.nexo_tv_row, parent, false)
         if (type == 1 && parent.height > 0) {
             view.layoutParams.height = (parent.height * 0.56f).toInt()
         }
-        return if (type == 1) Hero(view) else Row(view)
+        return when (type) {
+            1 -> Hero(view)
+            4 -> Retry(view)
+            else -> Row(view)
+        }
     }
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         val data = getItem(position)
-        if (holder is Hero) holder.bind(data) else (holder as Row).bind(data)
+        when (holder) {
+            is Hero -> holder.bind(data)
+            is Row -> holder.bind(data)
+            is Retry -> holder.bind(data)
+            else -> holder.itemView.tag = "home-loading:${data.key}"
+        }
     }
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         if (holder is Row) holder.release()
-        else (holder as Hero).image.dispose()
+        else if (holder is Hero) holder.image.dispose()
         super.onViewRecycled(holder)
     }
     fun saveScroll() { master?.let { list -> for (i in 0 until list.childCount) (list.getChildViewHolder(list.getChildAt(i)) as? Row)?.save() } }
@@ -65,11 +99,18 @@ internal class NexoTvHomeAdapter(
     fun restore(anchor: TvFocusAnchor?, allowed: () -> Boolean = { true }, completed: () -> Unit) {
         val list = master ?: return
         if (!allowed() || currentList.isEmpty()) return
-        val position = currentList.indexOfFirst { it.key == anchor?.sectionKey }.takeIf { it >= 0 }
-            ?: if (anchor != null && currentList.size > 1 && currentList.first().hero != null) 1 else 0
+        val remembered = currentList.indexOfFirst { it.key == anchor?.sectionKey }
+        if (remembered >= 0 && currentList[remembered].placeholder) return
+        if (remembered < 0 && anchor != null && currentList.any { it.placeholder }) return
+        val available = currentList.indices.filterNot { currentList[it].placeholder }
+        val position = available.firstOrNull { currentList[it].key == anchor?.sectionKey }
+            ?: available.firstOrNull { anchor == null || currentList[it].hero == null }
+            ?: available.firstOrNull() ?: return
         val finish = {
             list.stopScroll()
-            (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(position, 0)
+            if (anchor != null || !currentList.first().placeholder) {
+                (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(position, 0)
+            }
             completed()
         }
         val holder = list.findViewHolderForAdapterPosition(position)
@@ -83,12 +124,41 @@ internal class NexoTvHomeAdapter(
                 val rowAnchor = anchor?.takeIf { it.sectionKey == target } ?: memory[target]
                 holder.focusItem(rowAnchor, allowed, finish)
             }
+            is Retry -> { if (holder.button.requestFocus()) finish() }
         }
     }
     private fun vertical(key: String, delta: Int) {
         val index = currentList.indexOfFirst { it.key == key }
-        val next = currentList.getOrNull(index+delta) ?: return
+        if (index < 0) return
+        val next = generateSequence(index + delta) { it + delta }
+            .takeWhile { it in currentList.indices }.map { currentList[it] }.firstOrNull { !it.placeholder } ?: return
         restore(memory[next.key] ?: TvFocusAnchor(next.key, "", 0)) {}
+    }
+    private inner class Retry(view: View) : RecyclerView.ViewHolder(view) {
+        val button: View = view.findViewById(R.id.nexo_tv_row_retry)
+        private val title: TextView = view.findViewById(R.id.nexo_tv_row_title)
+
+        init {
+            button.id = View.generateViewId()
+            view.findViewById<View>(R.id.nexo_tv_row_list).isVisible = false
+            button.isVisible = true
+        }
+
+        fun bind(data: TvHomeRow) {
+            itemView.tag = "home-retry:${data.key}"
+            title.text = data.title
+            button.setOnClickListener { retrySection(data.key) }
+            button.setOnFocusChangeListener { view, hasFocus ->
+                if (hasFocus) focused(TvFocusAnchor(data.key, "@retry", 0), view)
+            }
+            button.setOnKeyListener { _, code, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) false else when (code) {
+                    KeyEvent.KEYCODE_DPAD_UP -> { vertical(data.key, -1); true }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> { vertical(data.key, 1); true }
+                    else -> false
+                }
+            }
+        }
     }
     private inner class Hero(view: View) : RecyclerView.ViewHolder(view) {
         val image: ImageView = view.findViewById(R.id.nexo_tv_hero_image)
@@ -223,6 +293,29 @@ internal class NexoTvHomeAdapter(
             val target = list.findViewHolderForAdapterPosition(index)?.itemView
             if (target != null) { if(target.requestFocus()) completed() }
             else { list.scrollToPosition(index); list.doOnNextLayout { if (row?.key == data.key) focusItem(anchor, allowed, completed) } }
+        }
+    }
+}
+
+private class TvHomePlaceholder(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val density = resources.displayMetrics.density
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        isFocusable = false
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val x = 24 * density
+        paint.color = 0xff262a32.toInt()
+        canvas.drawRoundRect(x, 16 * density, x + 128 * density, 34 * density, 5 * density, 5 * density, paint)
+        val cardHeight = resources.getDimension(R.dimen.nexo_tv_home_row_height) - 24 * density
+        val cardWidth = cardHeight * 2 / 3
+        var left = x
+        while (left < width) {
+            canvas.drawRoundRect(left, 43 * density, left + cardWidth, 43 * density + cardHeight, 8 * density, 8 * density, paint)
+            left += cardWidth + 12 * density
         }
     }
 }
