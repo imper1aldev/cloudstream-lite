@@ -1,15 +1,18 @@
 package com.lagradost.cloudstream3
 
+import android.os.SystemClock
 import androidx.lifecycle.ViewModelProvider
 import androidx.preference.PreferenceManager
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKey
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.VIDEO_POS_DUR
 import com.lagradost.cloudstream3.ui.lite.LitePlayerProbeActivity
 import com.lagradost.cloudstream3.ui.player.*
+import com.lagradost.cloudstream3.ui.result.buildResultEpisode
 import com.lagradost.cloudstream3.ui.settings.Globals.updateTv
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -37,7 +40,11 @@ class LiteProgressivePlaybackTest {
         }
     }
     internal data class Load(val name: String?, val sameEpisode: Boolean)
-    internal class Fixture(layout: Int = InstrumentationRegistry.getArguments().getString("nexo_tv_layout")?.toIntOrNull() ?: 0, realPlayer: Boolean = false) : AutoCloseable {
+    internal class Fixture(
+        layout: Int = InstrumentationRegistry.getArguments().getString("nexo_tv_layout")?.toIntOrNull() ?: 0,
+        realPlayer: Boolean = false,
+        tmdbId: String? = null,
+    ) : AutoCloseable {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
@@ -91,12 +98,19 @@ class LiteProgressivePlaybackTest {
                 vm = ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
             }
             await { generator.callbacks.isNotEmpty() }
-            setProvider()
+            setProvider(tmdbId = tmdbId)
         }
-        fun setProvider(apiName: String = "NexoStream") {
+        fun setProvider(apiName: String = "NexoStream", tmdbId: String? = null) {
             val response = runBlocking { object : MainAPI() { override var name = apiName }
-                .newMovieLoadResponse("Fixture", "https://fixture.invalid", TvType.Movie, "data") }
-            scenario.onActivity { vm.modifyState { copy(generatorState = generatorState?.copy(response = response)) } }
+                .newMovieLoadResponse("Fixture", "https://fixture.invalid", TvType.Movie, "data") { addTMDbId(tmdbId) } }
+            scenario.onActivity {
+                vm.modifyState {
+                    copy(
+                        generatorState = generatorState?.copy(response = response),
+                        loading = if (tmdbId != null && loading is Resource.Loading) Resource.Loading("fixture") else loading,
+                    )
+                }
+            }
             idle()
         }
         fun idle() { instrumentation.waitForIdleSync() }
@@ -128,6 +142,45 @@ class LiteProgressivePlaybackTest {
             context.updateTv()
         }
     }
+    @Test fun documentedSeriesRequiresAnExplicitProviderEpisodeNumber() {
+        for (number in listOf(1, null)) Fixture().use { fixture ->
+            val provider = object : MainAPI() { override var name = "NexoStream" }
+            val data = "https://fixture.invalid/episode"
+            val response = runBlocking {
+                val providerEpisode = provider.newEpisode(data) { season = 1; episode = number }
+                provider.newTvSeriesLoadResponse("Fixture", "https://fixture.invalid", TvType.TvSeries, listOf(providerEpisode)) {
+                    addTMDbId("93405")
+                }
+            }
+            val id = fixture.generator.getId(0)
+            val activeEpisode = buildResultEpisode(
+                "Fixture", episode = 1, seasonIndex = 1, data = data, apiName = provider.name,
+                id = id, index = 0, tvType = TvType.TvSeries, parentId = id,
+            )
+            fixture.scenario.onActivity {
+                fixture.vm.modifyState {
+                    copy(
+                        generatorState = generatorState?.copy(response = response, meta = activeEpisode),
+                        loading = Resource.Loading("episode-metadata"),
+                    )
+                }
+            }
+            fixture.idle()
+            SystemClock.sleep(300)
+            fixture.emit("CAST")
+            if (number == null) {
+                fixture.await { fixture.loads.isNotEmpty() }
+                assertEquals("[Fixture][CAST] Server", fixture.loads.first().name)
+            } else {
+                SystemClock.sleep(2_400)
+                assertTrue("A documented episode fell back before the LAT link arrived", fixture.loads.isEmpty())
+                fixture.emit("LAT")
+                fixture.await { fixture.loads.isNotEmpty() }
+                assertEquals("[Fixture][LAT] Server", fixture.loads.first().name)
+            }
+        }
+    }
+
     @Test fun seekNearEndKeepsLateServersAndCompletesCurrentExtraction() {
         listOf(0, 1).forEach { episode -> Fixture().use { f ->
             var extraction = 0

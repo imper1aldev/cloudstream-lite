@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "tmdbId": 354912,
+      "languages": ["LAT"],
+      "source": "https://cinemedios.com/noticias/disney-anuncia-el-elenco-de-doblaje-para-latinoamerica-de-coco-la-nueva-pelicula-de-disney-pixar/",
+      "reviewedOn": "2026-12-06"
+    },
+    {
+      "tmdbId": 87108, "season": 1, "episode": 5,
+      "languages": ["LAT"],
+      "source": "https://doblaje.fandom.com/es/wiki/Chernobyl",
+      "reviewedOn": "2026-12-06"
+    },
+    {
+      "tmdbId": 93405, "season": 1, "episode": 1,
+      "languages": ["LAT"],
+      "source": "https://doblaje.fandom.com/es/wiki/El_juego_del_calamar#Créditos",
+      "reviewedOn": "2026-12-06"
+    },
+    {
+      "tmdbId": 312359, "season": 1, "episode": 1,
+      "languages": ["LAT", "JPN", "ENG", "POR"],
+      "source": "https://www.crunchyroll.com/es-es/watch/GE00389313JAJP/episode-1",
+      "reviewedOn": "2026-12-06"
+    },
+    {
+      "tmdbId": 312359, "season": 1, "episode": 2,
+      "languages": ["LAT", "JPN", "ENG", "POR"],
+      "source": "https://www.crunchyroll.com/es/watch/GE00389314ES419/the-god-of-destruction-heads-to-the-planet-of-the-kai",
+      "reviewedOn": "2026-12-06"
+    },
+    {
+      "tmdbId": 312359, "season": 1, "episode": 3,
+      "languages": ["LAT", "JPN", "ENG", "POR"],
+      "source": "https://www.crunchyroll.com/watch/GE00389315ES419/the-god-of-destruction-heads-to-earth",
+      "reviewedOn": "2026-12-06"
+    }
+  ]
+}
