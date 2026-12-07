@@ -62,6 +62,7 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.getTMDbId
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.databinding.DialogOnlineSubtitlesBinding
 import com.lagradost.cloudstream3.databinding.FragmentPlayerBinding
@@ -99,6 +100,7 @@ import com.lagradost.cloudstream3.ui.lite.LitePlaybackMetrics
 import com.lagradost.cloudstream3.ui.lite.LiteStartupDeadline
 import com.lagradost.cloudstream3.ui.lite.NexoCredits
 import com.lagradost.cloudstream3.ui.lite.NexoNextEpisodeCard
+import com.lagradost.cloudstream3.ui.lite.NexoDubCatalog
 import com.lagradost.cloudstream3.ui.lite.NexoNextEpisodeCountdown
 import com.lagradost.cloudstream3.ui.lite.findNexoCredits
 import com.lagradost.cloudstream3.ui.lite.nexoNextPreloadPosition
@@ -218,6 +220,8 @@ class GeneratorPlayer : FullScreenPlayer() {
     private var liteStartupJob: Job? = null
     private var liteAudioJob: Job? = null
     private var liteAudioTiming = LiteAudioTiming()
+    private var liteDubLookup: Job? = null
+    private var liteDocumentedLat = false
     private var liteAudioPlayer: Player? = null
     private var liteAudioPreparation: LiteAudioPreparation? = null
     private val litePreparationFailures = mutableSetOf<String>()
@@ -413,8 +417,9 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     private fun prepareLitePlaybackInstance() {
-        if (litePlaybackInstance == viewModel.state.instance) return
-        litePlaybackInstance = viewModel.state.instance
+        val state = viewModel.state
+        if (litePlaybackInstance == state.instance) return
+        litePlaybackInstance = state.instance
         liteAudioPlayer?.removeListener(liteAudioListener)
         liteAudioPlayer = null
         closeLiteAudioWindow()
@@ -428,6 +433,27 @@ class GeneratorPlayer : FullScreenPlayer() {
         liteSlowStarts.clear()
         releasePlayer()
         updateLiteMetricsSession()
+
+        liteDubLookup?.cancel()
+        liteDocumentedLat = false
+        val generator = state.generatorState ?: return
+        val response = generator.response ?: return
+        val tmdbId = response.getTMDbId()?.toIntOrNull() ?: return
+        val movie = response.type.isMovieType()
+        val episode = if (movie) null else generator.meta as? ResultEpisode
+        val season = episode?.seasonIndex
+        if (!movie) {
+            val number = episode?.episode ?: return
+            // The episode builder can substitute its list index for a missing provider number.
+            val exact = (response as? TvSeriesLoadResponse)?.episodes?.any {
+                it.season == season && it.episode == number && it.data == episode.data
+            } == true
+            if (season == null || !exact) return
+        }
+        liteDubLookup = viewLifecycleOwner.lifecycleScope.launch {
+            val hasLat = NexoDubCatalog.bundled.hasLat(tmdbId, season, episode?.episode)
+            if (viewModel.state.instance == state.instance) liteDocumentedLat = hasLat
+        }
     }
 
     private fun liteCandidate(display: DisplayLink): LiteCandidate {
@@ -465,14 +491,16 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
         val now = SystemClock.elapsedRealtime()
         if (isPlayerActive.get()) {
-            val lat = eligible.firstOrNull {
+            val latCandidates = eligible.filter {
                 // These formats met the handoff budget repeatedly in the app on HPE.
-                val source = it.link.first ?: return@firstOrNull false
+                val source = it.link.first ?: return@filter false
                 val measuredFormat = source.type == ExtractorLinkType.M3U8 ||
                     (source.type == ExtractorLinkType.VIDEO && android.net.Uri.parse(source.url).lastPathSegment
                         ?.endsWith(".mp4", ignoreCase = true) == true)
-                measuredFormat && liteAudioCode(it.link) == "LAT"
+                measuredFormat && liteAudioCode(it.link) == "LAT" && linkIdentity(it.link) !in litePreparationFailures
             }
+            val preparedId = liteAudioPreparation?.id
+            val lat = latCandidates.firstOrNull { linkIdentity(it.link) == preparedId } ?: latCandidates.firstOrNull()
             maybeSwitchToPreparedLat(lat?.link, now)
             if (extractionComplete && liteAudioPreparation == null && litePreviousWorkingLink == null) {
                 maybeUpgradeLiteQuality(eligible)
@@ -484,9 +512,9 @@ class GeneratorPlayer : FullScreenPlayer() {
         val fallbackAudio = fallback?.link?.let(::liteAudioCode)
         val foreignFallback = fallbackAudio != null && fallbackAudio != "CAST" && fallbackAudio != "SPA"
         val hadFallback = liteAudioTiming.hasFallback
-        val normalDeadline = liteAudioTiming.startDeadline(now, fallback != null)
-        if (lat != null && !extractionComplete && hadFallback && normalDeadline != null &&
-            now < normalDeadline && foreignFallback
+        val initialDeadline = liteAudioTiming.startDeadline(now, fallback != null, documentedLat = liteDocumentedLat)
+        if (lat != null && !extractionComplete && hadFallback && initialDeadline != null &&
+            now < initialDeadline && foreignFallback
         ) prepareLiteAudio(lat.link, now, if (isNextEpisode) 0L else getPos())
         val preparation = liteAudioPreparation
         val waiting = preparation?.takeIf { it.ready == null && foreignFallback }
@@ -581,9 +609,11 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (lat == null || !native.isPlaying || native.isCurrentMediaItemLive ||
             selectSourceDialog?.isShowing == true || selectTrackDialog?.isShowing == true
         ) {
-            if (liteAudioPreparation != null) scheduleLiteAudioCheck(80)
+            if (lat == null) clearLiteAudioPreparation()
+            else if (liteAudioPreparation != null) scheduleLiteAudioCheck(80)
             return
         }
+        if (liteAudioPreparation?.id?.let { it != linkIdentity(lat) } == true) clearLiteAudioPreparation()
         prepareLiteAudio(lat, now, native.currentPosition + 700)
         val preparation = liteAudioPreparation ?: return
         val ready = preparation.ready
@@ -2272,6 +2302,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun onDestroyView() {
         liteStartupJob?.cancel()
+        liteDubLookup?.cancel()
         liteAudioPlayer?.removeListener(liteAudioListener)
         liteAudioPlayer = null
         closeLiteAudioWindow()

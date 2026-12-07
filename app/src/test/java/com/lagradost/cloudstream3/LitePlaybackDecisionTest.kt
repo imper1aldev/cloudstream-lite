@@ -5,6 +5,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LitePlaybackDecisionTest {
+    @Test fun documentedLatUsesOneFiveSecondBudget() {
+        val timing = LiteAudioTiming()
+        assertNull(timing.startDeadline(900, hasFallback = false, documentedLat = true))
+        assertEquals(6_000L, timing.startDeadline(1_000, hasFallback = true, documentedLat = true))
+        assertEquals(6_000L, timing.startDeadline(5_500, hasFallback = true, preparingLatSince = 5_400))
+    }
+
+    @Test fun lateCatalogResultCannotExtendAnUnknownAttempt() {
+        val timing = LiteAudioTiming()
+        assertEquals(3_000L, timing.startDeadline(1_000, hasFallback = true))
+        assertEquals(3_000L, timing.startDeadline(2_500, hasFallback = true, documentedLat = true))
+    }
+
+    @Test fun identicalLinksStartInLatOnlyWhenTheDocumentedWindowIsOpen() {
+        val cast = LiteCandidate("cast", parseLiteLinkName("[A][CAST] Test"), 1080)
+        val lat = LiteCandidate("lat", parseLiteLinkName("[A][LAT] Test"), 720)
+        fun selectedAtTwoSeconds(documentedLat: Boolean): String? {
+            val timing = LiteAudioTiming()
+            val deadline = timing.startDeadline(100, hasFallback = true, documentedLat = documentedLat)!!
+            return chooseLiteStart(listOf(cast), false, false, fallbackAllowed = 2_100 >= deadline)
+        }
+        assertEquals("cast", selectedAtTwoSeconds(false))
+        assertNull(selectedAtTwoSeconds(true))
+        assertEquals("lat", chooseLiteStart(listOf(cast, lat), false, false))
+        assertEquals("cast", chooseLiteStart(listOf(cast), true, false))
+    }
+
     @Test fun finalUpgradeUsesExistingRankingWithinTheActiveAudio() {
         val current = LiteCandidate("current", parseLiteLinkName("[A][CAST] Voe"), 720)
         val sameAudio = current.copy(id = "same", quality = 1080)

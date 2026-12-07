@@ -15,17 +15,28 @@ fun chooseLiteStart(
 }
 
 internal class LiteAudioTiming {
+    private val usualWaitMs = 2_000L
+    private val extendedWaitMs = 5_000L
     private var fallbackAt: Long? = null
+    private var initialWaitMs = usualWaitMs
     val hasFallback: Boolean get() = fallbackAt != null
     private var firstFrameAt: Long? = null
     private var switchClosed = false
 
-    fun startDeadline(nowMs: Long, hasFallback: Boolean, preparingLatSince: Long? = null): Long? {
+    fun startDeadline(
+        nowMs: Long,
+        hasFallback: Boolean,
+        preparingLatSince: Long? = null,
+        documentedLat: Boolean = false,
+    ): Long? {
         if (!hasFallback) return null
-        val first = fallbackAt ?: nowMs.also { fallbackAt = it }
-        val normalDeadline = first + 2_000
-        return if (preparingLatSince != null && preparingLatSince < normalDeadline) first + 5_000
-        else normalDeadline
+        val first = fallbackAt ?: nowMs.also {
+            fallbackAt = it
+            initialWaitMs = if (documentedLat) extendedWaitMs else usualWaitMs
+        }
+        val deadline = first + initialWaitMs
+        return if (preparingLatSince != null && preparingLatSince < deadline) first + extendedWaitMs
+        else deadline
     }
 
     fun firstFrame(nowMs: Long) {

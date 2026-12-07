@@ -10,9 +10,11 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class NexoProgressiveLatHpeTest {
@@ -100,6 +102,69 @@ class NexoProgressiveLatHpeTest {
             InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("stream", "\n$sample\n") })
             if (baseline) assertTrue("Legacy start measured at ${elapsed}ms", elapsed >= 4_000)
             else assertTrue("Current start measured at ${elapsed}ms", elapsed in 2_000..3_999)
+        }
+    }
+
+    @Test fun measuresCatalogWindowWithTheSameLinkSequence() {
+        val args = InstrumentationRegistry.getArguments()
+        val port = args.getString("precachingProbePort")?.toIntOrNull()
+        assumeTrue("Requires the local synthetic media server", port != null)
+        val candidate = args.getString("expectDubCatalog") == "true"
+        for (test in listOf("late-lat", "no-lat", "unknown", "complete")) {
+            val id = "catalog-${SystemClock.elapsedRealtimeNanos()}"
+            val oldPath = "/initial/$id/mp4/video.mp4"
+            val latPath = "/replacement/$id/mp4/video.mp4"
+            val metadataId = if (test == "unknown") "999999999" else "354912"
+            LiteProgressivePlaybackTest.Fixture(realPlayer = true, tmdbId = metadataId).use { fixture ->
+                // Allow the same time for the optional metadata lookup in both APKs.
+                SystemClock.sleep(300)
+                val begin = SystemClock.elapsedRealtime()
+                fixture.emit("CAST", url = "http://127.0.0.1:$port$oldPath")
+                var sent = false
+                var playerWithListener: ExoPlayer? = null
+                val frame = AtomicReference<Pair<String, Long>?>()
+                fixture.await(10_000) {
+                    val elapsed = SystemClock.elapsedRealtime() - begin
+                    if (!sent && test == "late-lat" && elapsed >= 3_300) {
+                        sent = true
+                        fixture.emit("LAT", url = "http://127.0.0.1:$port$latPath")
+                    } else if (!sent && test == "complete" && elapsed >= 850) {
+                        sent = true
+                        fixture.finish()
+                    }
+                    fixture.scenario.onActivity {
+                        val player = fixture.fragment.playerView?.player as? ExoPlayer ?: return@onActivity
+                        val path = player.currentMediaItem?.localConfiguration?.uri?.path ?: return@onActivity
+                        if (player !== playerWithListener) {
+                            playerWithListener = player
+                            player.addListener(object : Player.Listener {
+                                override fun onRenderedFirstFrame() {
+                                    val currentPath = player.currentMediaItem?.localConfiguration?.uri?.path ?: return
+                                    frame.compareAndSet(null, currentPath to SystemClock.elapsedRealtime())
+                                    player.removeListener(this)
+                                }
+                            })
+                        }
+                        if (player.isPlaying && player.videoFormat != null) {
+                            frame.compareAndSet(null, path to SystemClock.elapsedRealtime())
+                        }
+                    }
+                    frame.get() != null
+                }
+                val (path, firstFrame) = checkNotNull(frame.get())
+                val elapsed = firstFrame - begin
+                val audio = if (path == latPath) "LAT" else "CAST"
+                val sample = "CATALOG,${if (candidate) "candidate" else "baseline"},$test,$audio,$elapsed"
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("stream", "\n$sample\n") })
+                assertEquals(if (candidate && test == "late-lat") latPath else oldPath, path)
+                val expected = when {
+                    test == "complete" -> 850L..1_999L
+                    candidate && test == "late-lat" -> 3_300L..4_999L
+                    candidate && test == "no-lat" -> 5_000L..6_999L
+                    else -> 2_000L..3_299L
+                }
+                assertTrue("Unexpected first frame after ${elapsed}ms for $test", elapsed in expected)
+            }
         }
     }
 
