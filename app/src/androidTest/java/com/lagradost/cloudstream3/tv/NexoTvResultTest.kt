@@ -396,11 +396,13 @@ class NexoTvResultTest {
     @Test fun movieSeriesAnimeAndHiddenActionsUseExistingModel() = com.lagradost.cloudstream3.LiteRealPlayerSwitchTest.MediaServer().use { media ->
         ownResultExists()
         val provider=Provider(media.url("episode.wav"))
+        // Title IDs omit the provider host. Give this fixture its own path in the playback cache.
+        val pages = "${provider.mainUrl}/test-${System.nanoTime()}"
         NexoTvTestEnvironment(provider).use { env ->
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 fun fragment(a: MainActivity) = (a.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment).childFragmentManager.primaryNavigationFragment!!
                 fun open(kind: String, title: String) {
-                    scenario.onActivity { env.register(); it.loadResult("${provider.mainUrl}/$kind",provider.name,title) }
+                    scenario.onActivity { env.register(); it.loadResult("$pages/$kind",provider.name,title) }
                     env.await(scenario,"Details title missing: $title") { it.findViewById<TextView>(env.id("nexo_tv_result_title"))?.text?.toString()==title }
                 }
                 env.await(scenario,"Home not ready") { it.findViewById<RecyclerView>(env.id("nexo_tv_home_list"))?.adapter?.itemCount?.let { n -> n>0 }==true }
@@ -479,10 +481,12 @@ class NexoTvResultTest {
     @Test fun consumedAutostartDoesNotExtractAgainAfterRecreation() = com.lagradost.cloudstream3.LiteRealPlayerSwitchTest.MediaServer().use { media ->
         ownResultExists()
         val provider=Provider(media.url("episode.wav"))
+        // Title IDs omit the provider host. Give this fixture its own path in the playback cache.
+        val pages = "${provider.mainUrl}/test-${System.nanoTime()}"
         NexoTvTestEnvironment(provider).use { env ->
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 env.await(scenario,"Home not ready") { it.findViewById<RecyclerView>(env.id("nexo_tv_home_list"))?.adapter?.itemCount?.let { n -> n>0 }==true }
-                scenario.onActivity { env.register(); it.loadResult("${provider.mainUrl}/movie",provider.name,"Movie fixture",START_ACTION_RESUME_LATEST,0) }
+                scenario.onActivity { env.register(); it.loadResult("$pages/movie",provider.name,"Movie fixture",START_ACTION_RESUME_LATEST,0) }
                 env.await(scenario,"Initial autostart did not reach provider") { provider.extracts.size==1 }
                 returnFromLaunchedPlayer(env, scenario, "Movie fixture")
                 scenario.recreate()
