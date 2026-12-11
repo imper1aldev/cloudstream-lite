@@ -422,7 +422,7 @@ class NexoTvResultTest {
                 scenario.onActivity { it.findViewById<View>(favoriteFocus).requestFocus() }
                 scenario.recreate()
                 env.await(scenario,"Details action focus not restored") { it.currentFocus?.id==favoriteFocus }
-                assertEquals(1,provider.loads.count { it.endsWith("/movie") })
+                assertEquals(1,provider.loads.count { it == "$pages/movie" })
                 open("series","Series fixture")
                 env.await(scenario,"Season selector missing") { it.findViewById<View>(env.id("nexo_tv_result_season"))?.visibility==View.VISIBLE }
                 scenario.onActivity { it.findViewById<View>(env.id("nexo_tv_result_season")).performClick() }
@@ -493,7 +493,7 @@ class NexoTvResultTest {
                 env.await(scenario,"Details did not survive autostart recreation") { it.findViewById<TextView>(env.id("nexo_tv_result_title"))?.text?.toString()=="Movie fixture" }
                 SystemClock.sleep(500)
                 assertEquals("Recreated Details replayed consumed start action",1,provider.extracts.size)
-                assertEquals(1,provider.loads.count { it.endsWith("/movie") })
+                assertEquals(1,provider.loads.count { it == "$pages/movie" })
             }
         }
     }
