@@ -378,14 +378,31 @@ class NexoTvResultTest {
             assertEquals(1,provider.loads.count { it.endsWith("/movie") })
         } }
     }
-    @Test fun movieSeriesAnimeAndHiddenActionsUseExistingModel() {
+    private fun returnFromLaunchedPlayer(env: NexoTvTestEnvironment, scenario: ActivityScenario<MainActivity>, title: String) {
+        env.await(scenario, "Expected the native player for $title") { activity ->
+            val host = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment
+            val player = host.childFragmentManager.primaryNavigationFragment as? com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+            player?.playerView?.player?.playbackState == androidx.media3.common.Player.STATE_READY
+        }
+        scenario.onActivity { activity ->
+            val host = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment
+            assertTrue(host.navController.popBackStack())
+        }
+        env.await(scenario, "Details missing after leaving the player") {
+            it.findViewById<TextView>(env.id("nexo_tv_result_title"))?.text?.toString() == title
+        }
+    }
+
+    @Test fun movieSeriesAnimeAndHiddenActionsUseExistingModel() = com.lagradost.cloudstream3.LiteRealPlayerSwitchTest.MediaServer().use { media ->
         ownResultExists()
-        val provider=Provider()
+        val provider=Provider(media.url("episode.wav"))
+        // Title IDs omit the provider host. Give this fixture its own path in the playback cache.
+        val pages = "${provider.mainUrl}/test-${System.nanoTime()}"
         NexoTvTestEnvironment(provider).use { env ->
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 fun fragment(a: MainActivity) = (a.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment).childFragmentManager.primaryNavigationFragment!!
                 fun open(kind: String, title: String) {
-                    scenario.onActivity { env.register(); it.loadResult("${provider.mainUrl}/$kind",provider.name,title) }
+                    scenario.onActivity { env.register(); it.loadResult("$pages/$kind",provider.name,title) }
                     env.await(scenario,"Details title missing: $title") { it.findViewById<TextView>(env.id("nexo_tv_result_title"))?.text?.toString()==title }
                 }
                 env.await(scenario,"Home not ready") { it.findViewById<RecyclerView>(env.id("nexo_tv_home_list"))?.adapter?.itemCount?.let { n -> n>0 }==true }
@@ -398,13 +415,14 @@ class NexoTvResultTest {
                     a.findViewById<View>(env.id("nexo_tv_result_play")).performClick()
                 }
                 env.await(scenario,"Movie payload changed") { provider.extracts.contains("movie-data") }
+                returnFromLaunchedPlayer(env, scenario, "Movie fixture")
                 scenario.onActivity { it.findViewById<View>(env.id("nexo_tv_result_favorite")).performClick() }
                 env.await(scenario,"Favorite action failed") { ViewModelProvider(fragment(it))[ResultViewModel2::class.java].favoriteStatus.value==true }
                 val favoriteFocus=env.id("nexo_tv_result_favorite")
                 scenario.onActivity { it.findViewById<View>(favoriteFocus).requestFocus() }
                 scenario.recreate()
                 env.await(scenario,"Details action focus not restored") { it.currentFocus?.id==favoriteFocus }
-                assertEquals(1,provider.loads.count { it.endsWith("/movie") })
+                assertEquals(1,provider.loads.count { it == "$pages/movie" })
                 open("series","Series fixture")
                 env.await(scenario,"Season selector missing") { it.findViewById<View>(env.id("nexo_tv_result_season"))?.visibility==View.VISIBLE }
                 scenario.onActivity { it.findViewById<View>(env.id("nexo_tv_result_season")).performClick() }
@@ -414,6 +432,7 @@ class NexoTvResultTest {
                 env.await(scenario,"Selected season episode missing") { it.findViewById<RecyclerView>(env.id("nexo_tv_result_episodes"))?.findViewHolderForAdapterPosition(0)?.itemView?.findViewById<TextView>(env.id("nexo_tv_episode_title"))?.text?.contains("Seventh")==true }
                 scenario.onActivity { a -> a.findViewById<RecyclerView>(env.id("nexo_tv_result_episodes")).findViewHolderForAdapterPosition(0)?.itemView?.performClick() }
                 env.await(scenario,"Season/episode payload was reconstructed incorrectly") { provider.extracts.contains("${provider.mainUrl}/season-2-episode-7") }
+                returnFromLaunchedPlayer(env, scenario, "Series fixture")
                 open("anime","Anime fixture")
                 env.await(scenario,"Dub selector missing") { it.findViewById<View>(env.id("nexo_tv_result_dub"))?.visibility==View.VISIBLE }
                 var dubLabel=""
@@ -422,6 +441,7 @@ class NexoTvResultTest {
                 env.await(scenario,"Anime episode missing") { it.findViewById<RecyclerView>(env.id("nexo_tv_result_episodes"))?.findViewHolderForAdapterPosition(0)?.itemView?.findViewById<TextView>(env.id("nexo_tv_episode_title"))?.text?.contains("Sub")==true }
                 scenario.onActivity { it.findViewById<View>(env.id("nexo_tv_result_play")).performClick() }
                 env.await(scenario,"Anime language payload changed") { provider.extracts.contains("${provider.mainUrl}/sub-1") }
+                returnFromLaunchedPlayer(env, scenario, "Anime fixture")
                 env.instrumentation.uiAutomation.takeScreenshot().let { bitmap -> java.io.File(env.context.getExternalFilesDir(null),"nexo-tv-result-anime.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it) };bitmap.recycle() }
                 open("soon","Soon fixture")
                 env.await(scenario,"Coming-soon play action visible") { it.findViewById<View>(env.id("nexo_tv_result_play"))?.visibility != View.VISIBLE }
@@ -458,19 +478,22 @@ class NexoTvResultTest {
             env.await(scenario,"Resume changed original payload") { provider.extracts.contains("${provider.mainUrl}/range-51") }
         } }
     }
-    @Test fun consumedAutostartDoesNotExtractAgainAfterRecreation() {
+    @Test fun consumedAutostartDoesNotExtractAgainAfterRecreation() = com.lagradost.cloudstream3.LiteRealPlayerSwitchTest.MediaServer().use { media ->
         ownResultExists()
-        val provider=Provider()
+        val provider=Provider(media.url("episode.wav"))
+        // Title IDs omit the provider host. Give this fixture its own path in the playback cache.
+        val pages = "${provider.mainUrl}/test-${System.nanoTime()}"
         NexoTvTestEnvironment(provider).use { env ->
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 env.await(scenario,"Home not ready") { it.findViewById<RecyclerView>(env.id("nexo_tv_home_list"))?.adapter?.itemCount?.let { n -> n>0 }==true }
-                scenario.onActivity { env.register(); it.loadResult("${provider.mainUrl}/movie",provider.name,"Movie fixture",START_ACTION_RESUME_LATEST,0) }
+                scenario.onActivity { env.register(); it.loadResult("$pages/movie",provider.name,"Movie fixture",START_ACTION_RESUME_LATEST,0) }
                 env.await(scenario,"Initial autostart did not reach provider") { provider.extracts.size==1 }
+                returnFromLaunchedPlayer(env, scenario, "Movie fixture")
                 scenario.recreate()
                 env.await(scenario,"Details did not survive autostart recreation") { it.findViewById<TextView>(env.id("nexo_tv_result_title"))?.text?.toString()=="Movie fixture" }
                 SystemClock.sleep(500)
                 assertEquals("Recreated Details replayed consumed start action",1,provider.extracts.size)
-                assertEquals(1,provider.loads.count { it.endsWith("/movie") })
+                assertEquals(1,provider.loads.count { it == "$pages/movie" })
             }
         }
     }

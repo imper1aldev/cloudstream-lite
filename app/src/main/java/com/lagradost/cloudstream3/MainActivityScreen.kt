@@ -1,5 +1,7 @@
 package com.lagradost.cloudstream3
 
+import com.lagradost.cloudstream3.ui.lite.visibleNexoReleaseNotes
+
 import android.text.format.Formatter.formatFileSize
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
@@ -174,7 +176,7 @@ object MainActivityScreen : Screen {
                 )
                 body = {
                     Text(
-                        text = parseMarkdown(state.file.changeLog),
+                        text = parseMarkdown(visibleNexoReleaseNotes(state.file.changeLog)),
                         modifier = Modifier.verticalScroll(rememberScrollState())
                     )
                 }

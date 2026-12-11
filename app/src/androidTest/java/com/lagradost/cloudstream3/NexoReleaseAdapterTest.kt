@@ -29,7 +29,6 @@ class NexoReleaseAdapterTest {
     }
     @Test fun incompatibleArchitectureIsReportedWithoutOfferingUpdate() {
         val instrumentation=InstrumentationRegistry.getInstrumentation()
-        val context=instrumentation.targetContext
         val fixture=org.json.JSONObject(instrumentation.context.assets.open("nexo/stable.json").bufferedReader().use { it.readText() })
         val assets=fixture.getJSONArray("assets")
         val incompatible=org.json.JSONArray()
@@ -41,14 +40,16 @@ class NexoReleaseAdapterTest {
         } catch(expected:com.lagradost.cloudstream3.ui.lite.NexoNoCompatibleApkException) { expected }
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             instrumentation.waitForIdleSync()
+            lateinit var expectedMessage: String
             scenario.onActivity {
+                expectedMessage = it.getString(R.string.nexo_no_compatible_apk)
                 ViewModelProvider(it)[GithubViewModel::class.java].updateState {
                     copy(dialog=com.lagradost.cloudstream4.viewmodels.GithubDialog(false,true,GithubUpdateDialogState.Error(error)))
                 }
             }
             LiteUiAutomation.waitFor {
                 if(android.os.Build.VERSION.SDK_INT>=33)instrumentation.uiAutomation.clearCache()
-                LiteUiAutomation.nodes(instrumentation.uiAutomation.rootInActiveWindow).any { it.text?.toString()==context.getString(R.string.nexo_no_compatible_apk) }
+                LiteUiAutomation.nodes(instrumentation.uiAutomation.rootInActiveWindow).any { it.text?.toString()==expectedMessage }
             }
             scenario.onActivity { ViewModelProvider(it)[GithubViewModel::class.java].onAction(GithubAction.Dismiss) }
         }

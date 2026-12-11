@@ -769,9 +769,22 @@
     <string name="compressor_makeup_hint">Aumenta el volumen general en +%d dB</string>
     <string name="compressor_threshold_hint">Sonidos más fuertes que %d dB son rechazados</string>
     <string name="background">Fondo</string>
-    <string name="edit_profile_image_url">URL</string>
+    <string name="edit_profile_image_url">Url</string>
     <string name="edit_profile_image_picker">Selector de imágenes</string>
     <string name="edit_profile_image_default">Imágenes por defecto</string>
     <string name="installed_plugins">Complementos instalados</string>
     <string name="compressor_makeup_label">Ajuste obtenido: +%d dB</string>
+    <string name="auto_skip_popup_settings">Saltar introducciones automáticamente</string>
+    <string name="auto_skip_popup_settings_des">Toca la pantalla o pulsa un botón del mando durante la cuenta regresiva para seguir viendo la introducción.</string>
+    <string name="auto_skip_countdown_settings">Segundos antes de saltar</string>
+    <string name="auto_skip_countdown_settings_des">Tiempo para cancelar el salto de la introducción.</string>
+    <string name="error_file_io_toast">No se pudo guardar el archivo. Revisa la carpeta de descargas.</string>
+    <string name="error_file_unknown_toast">La descarga falló. Vuelve a intentarlo.</string>
+    <string name="error_file_invalid_toast">No se pudo descargar desde esta fuente. Prueba con otra.</string>
+    <string name="error_settings_invalid_toast">Revisa la configuración de descargas.</string>
+    <string name="hardware_decoding">Decodificación por hardware</string>
+    <string name="hardware_then_software_decoding">Preferir hardware antes que software</string>
+    <string name="software_decoding_video">Decodificación de vídeo</string>
+    <string name="software_decoding_audio">Decodificación de audio</string>
+    <string name="software_decoding_audio_desc">La decodificación por software admite más formatos de audio.</string>
 </resources>

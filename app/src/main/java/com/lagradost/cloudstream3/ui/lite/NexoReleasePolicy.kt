@@ -45,9 +45,13 @@ fun chooseNexoApk(assets:List<NexoApkAsset>,supportedAbis:List<String>,channel:S
     }
 }
 
+private val releaseCodeMarker = Regex("<!-- nexostream-version-code: ([0-9]+) -->")
+
+fun visibleNexoReleaseNotes(body: String): String = body.replace(releaseCodeMarker, "").trim()
+
 /** Published by our release workflow; Android version codes order builds even at the same SHA. */
 fun nexoReleaseVersionCode(body: String): Long {
-    val matches = Regex("<!-- nexostream-version-code: ([0-9]+) -->").findAll(body).toList()
+    val matches = releaseCodeMarker.findAll(body).toList()
     val code = matches.singleOrNull()?.groupValues?.get(1)?.toLongOrNull()
     if (code == null || code !in 1L..2_100_000_000L) {
         throw java.io.IOException("Missing or invalid NexoStream build version")

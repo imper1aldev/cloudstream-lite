@@ -7,6 +7,15 @@ import java.io.FileNotFoundException
 import java.io.IOException
 
 class NexoReleasePolicyTest {
+    @Test fun readsVersionAndPresentsOnlyUserNotes() {
+        val notes = "Puedes saltar la introducción.\n\nSe corrigió el episodio anterior."
+        val body = "$notes\n\n<!-- nexostream-version-code: 7 -->\n"
+        assertEquals(7L, nexoReleaseVersionCode(body))
+        assertEquals(notes, visibleNexoReleaseNotes(body))
+        assertTrue(runCatching { nexoReleaseVersionCode(body + body) }.isFailure)
+        assertTrue(runCatching { nexoReleaseVersionCode(notes) }.isFailure)
+    }
+
     private val mime="application/vnd.android.package-archive"
     private fun asset(name:String,repo:String="imper1aldev/cloudstream-lite",digest:String?=null)=NexoApkAsset(name,"https://github.com/$repo/releases/download/v0.2.0/$name",mime,digest)
     @Test fun selectsFirstSupportedAbiIndependentlyOfAssetOrder() {

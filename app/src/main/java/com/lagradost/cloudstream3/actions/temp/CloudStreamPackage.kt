@@ -44,6 +44,8 @@ class CloudStreamPackage : OpenInAppAction(
     override val oneSource: Boolean = false
 
     companion object {
+        const val POSITION_EXTRA_ALT = "position"
+        const val DURATION_EXTRA_ALT = "duration"
         const val SUBTITLE_EXTRA: String = "subs" // Json of an array of MinimalVideoLink
         const val LINKS_EXTRA: String = "links" // Json of an array of MinimalSubtitleLink
         const val TITLE_EXTRA: String = "title" // Unused (String)

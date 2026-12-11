@@ -86,9 +86,10 @@ class LiteMobileDownloadTest {
                         })
                     }
                 }
+                lateinit var chooseLinkLabel: String
                 fun downloadButtons() = nodes().filter { node ->
                     node.isLongClickable && node.actionList.any {
-                        it.label?.toString() == context.getString(R.string.lite_choose_download_link)
+                        it.label?.toString() == chooseLinkLabel
                     }
                 }.sortedBy { Rect().also(it::getBoundsInScreen).top }
 
@@ -118,6 +119,7 @@ class LiteMobileDownloadTest {
                 cancelFixtureDownloads()
                 try {
                     ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                        scenario.onActivity { chooseLinkLabel = it.getString(R.string.lite_choose_download_link) }
                         env.await(scenario, "Main navigation not ready") {
                             it.findViewById<android.view.View>(R.id.nav_host_fragment) != null
                         }

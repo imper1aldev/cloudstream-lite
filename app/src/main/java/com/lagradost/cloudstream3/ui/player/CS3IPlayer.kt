@@ -112,6 +112,7 @@ import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import com.lagradost.cloudstream4.AppSettings
+import com.lagradost.cloudstream4.SoftwareDecoding
 import kotlinx.coroutines.delay
 import okhttp3.Interceptor
 import org.chromium.net.CronetEngine
@@ -682,6 +683,8 @@ class CS3IPlayer : IPlayer {
                 removeListener(it)
                 playerListener = null
             }
+            // LiveHelper's map holds the player through its listener, so it is never freed otherwise
+            LiveHelper.unregisterPlayer(this)
             stop()
             release()
         }
@@ -729,6 +732,7 @@ class CS3IPlayer : IPlayer {
 
     companion object {
         private const val CRONET_TIMEOUT_MS = 15_000
+        private const val SKIP_CHAPTER_END_MARGIN_MS = 500L
 
         /**
          * Single shared engine, to minimize the overhead of maintaining many as:
@@ -1086,7 +1090,9 @@ class CS3IPlayer : IPlayer {
                             if (lastTimeStamp.skipToNextEpisode) {
                                 handleEvent(CSPlayerEvent.NextEpisode, source)
                             } else {
-                                seekTo(lastTimeStamp.timestamp.endMs + 1L)
+                                // A small margin past the end so the last frames
+                                // of the skipped section are not shown
+                                seekTo(lastTimeStamp.timestamp.endMs + SKIP_CHAPTER_END_MARGIN_MS)
                             }
                             event(TimestampSkippedEvent(timestamp = lastTimeStamp, source = source))
                         }
@@ -1168,53 +1174,46 @@ class CS3IPlayer : IPlayer {
                         .build()
                 )
                 .setRenderersFactory { eventHandler, videoRendererEventListener, audioRendererEventListener, _, metadataRendererOutput ->
-                    val settingsManager = PreferenceManager.getDefaultSharedPreferences(context)
-                    val current = settingsManager.getInt(
-                        context.getString(R.string.software_decoding_key),
-                        -1
-                    )
-                    val isAudioOnly = current == 3 || current == 4
-                    val (isSoftwareDecodingEnabled, isSoftwareDecodingPreferred) = when (current) {
-                        0 -> true to false // HW+SW, aka on but prefer hw
-                        2 -> true to true // SW+HW, aka on but prefer sw
-                        1 -> false to false // HW, aka off
-                        3 -> true to true // HW+ but prefer sw audio
-                        4 -> true to false // HW+ but prefer hw audio
-                        // -1 = automatic
-                        // We do not want tv to have software decoding, because of crashes
-                        else -> isLayout(PHONE or EMULATOR) to false
-                    }
+                    val settings = AppSettings(context)
 
                     // Only create the compressor when the setting is actually enabled.
                     // When it's off, `compressor` stays null and nothing about the audio
-                    // pipeline is touched — same behaviour as before this feature existed.
-                    val isCompressorEnabled = settingsManager.getBoolean(
-                        context.getString(R.string.compressor_enabled_key),
-                        false
-                    )
-                    compressor =
-                        if (isCompressorEnabled) DynamicRangeCompressor().apply { restoreSavedSettings() } else null
+                    // pipeline is touched — same behavior as before this feature existed.
+                    val isCompressorEnabled = settings.player.compressorEnabled.get()
+                    compressor = if (isCompressorEnabled) {
+                        DynamicRangeCompressor().apply { restoreSavedSettings() }
+                    } else {
+                        null
+                    }
+
+                    val automaticMode = if (isLayout(PHONE or EMULATOR)) {
+                        DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                    } else {
+                        DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                    }
+                    val audioDecoding = when (settings.player.audioSoftwareDecoding.get()) {
+                        SoftwareDecoding.Automatic -> automaticMode
+                        SoftwareDecoding.Hardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                        SoftwareDecoding.HardwareThenSoftware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                        SoftwareDecoding.SoftwareThenHardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                    }
+
+                    val videoDecoding = when (settings.player.videoSoftwareDecoding.get()) {
+                        SoftwareDecoding.Automatic -> automaticMode
+                        SoftwareDecoding.Hardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                        SoftwareDecoding.HardwareThenSoftware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                        SoftwareDecoding.SoftwareThenHardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                    }
 
                     val factory =
-                        if (isAudioOnly) {
-                            FixedNextRenderersFactoryWithoutVideo(context, compressor).apply {
+                        if (videoDecoding != DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF || audioDecoding != DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF) {
+                            CustomRenderersFactory(
+                                context,
+                                compressor,
+                                audioDecoding = audioDecoding,
+                                videoDecoding = videoDecoding
+                            ).apply {
                                 setEnableDecoderFallback(true)
-                                setExtensionRendererMode(
-                                    if (isSoftwareDecodingPreferred)
-                                        DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-                                    else
-                                        DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
-                                )
-                            }
-                        } else if (isSoftwareDecodingEnabled) {
-                            FixedNextRenderersFactory(context, compressor).apply {
-                                setEnableDecoderFallback(true)
-                                setExtensionRendererMode(
-                                    if (isSoftwareDecodingPreferred)
-                                        DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-                                    else
-                                        DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
-                                )
                             }
                         } else {
                             val activeCompressor = compressor
@@ -1223,7 +1222,7 @@ class CS3IPlayer : IPlayer {
                                 DefaultRenderersFactory(context)
                             } else {
                                 object : DefaultRenderersFactory(context) {
-                                    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+                                    @OptIn(UnstableApi::class)
                                     override fun buildAudioSink(
                                         ctx: Context,
                                         enableFloatOutput: Boolean,
@@ -1332,8 +1331,8 @@ class CS3IPlayer : IPlayer {
                 }
                 .setTrackSelector(
                     trackSelector ?: getTrackSelector(
-                        context,
-                        maxVideoHeight
+                        context = context,
+                        maxVideoHeight = maxVideoHeight,
                     )
                 )
                 // Allows any seeking to be +- 0.3s to allow for faster seeking
@@ -1506,7 +1505,6 @@ class CS3IPlayer : IPlayer {
             Int.MAX_VALUE
         )
         val settings = AppSettings(context)
-
         try {
             hasUsedFirstRender = false
 
