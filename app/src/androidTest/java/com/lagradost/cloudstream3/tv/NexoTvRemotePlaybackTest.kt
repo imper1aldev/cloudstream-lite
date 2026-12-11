@@ -52,7 +52,13 @@ class NexoTvRemotePlaybackTest {
                     var activeModel:PlayerGeneratorViewModel?=null
                     try {
                         val search=runBlocking(Dispatchers.IO) { withTimeout(60_000) { checkNotNull(api.search(query,1)) } }
-                        val match=search.items.firstOrNull { it.releaseYear()==year } ?: error("Expected release year absent; candidates="+search.items.map { "${it.name} (${it.releaseYear()})" })
+                        val match = search.items.firstOrNull { it.releaseYear() == year } ?: runBlocking(Dispatchers.IO) {
+                            // Some catalogs only publish the year on the details page.
+                            withTimeout(60_000) {
+                                search.items.filter { it.releaseYear() == null && it.name.equals(query, ignoreCase = true) }
+                                    .firstOrNull { api.load(it.url)?.year == year }
+                            }
+                        } ?: error("No search result matched the release year for $query ($year)")
                         item.put("title",match.name)
                         scenario.onActivity { it.loadResult(match.url,match.apiName,match.name) }
                         wait(scenario,60_000) { a -> (host(a).childFragmentManager.primaryNavigationFragment as? com.lagradost.cloudstream3.ui.tv.NexoTvResultFragment)?.let { ViewModelProvider(it)[ResultViewModel2::class.java].page.value is Resource.Success }==true }
