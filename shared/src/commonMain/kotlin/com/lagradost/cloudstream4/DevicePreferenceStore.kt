@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.TvType
 import com.mihon.common.preference.PreferenceStore
+import com.mihon.common.preference.getEnum
 import com.mihon.common.preference.getEnumSet
 
 @Composable
@@ -146,6 +147,10 @@ class ProviderPreferences(preferences: PreferenceStore) {
         "prefer_media_type_key_2", defaultPreferredMedia
     )
 
+    val enableNsfwOnProviders = preferences.getBoolean(
+        "enable_nsfw_on_providers_key", false
+    )
+
     val extensionLanguages = preferences.getStringSet(
         "provider_lang_key", setOf(AllLanguagesName)
     )
@@ -153,6 +158,13 @@ class ProviderPreferences(preferences: PreferenceStore) {
     val displayDubSub = preferences.getStringSet(
         "display_sub_key", defaultDub
     )
+}
+
+enum class SoftwareDecoding {
+    Automatic,
+    Hardware,
+    HardwareThenSoftware,
+    SoftwareThenHardware,
 }
 
 class PlayerPreferences(preferences: PreferenceStore) {
@@ -171,10 +183,25 @@ class PlayerPreferences(preferences: PreferenceStore) {
     val autoPlayEnabled = preferences.getBoolean("autoplay_next_key", true)
     val startPaused = preferences.getBoolean("start_paused_key", false)
     val skipOpEnabled = preferences.getBoolean("enable_skip_op_from_database", true)
+    val autoSkipEnabled = preferences.getBoolean("auto_skip_popup_key", false)
+    val autoSkipCountdown = preferences.getInt("auto_skip_countdown_key", 5)
     val autoRotateEnabled = preferences.getBoolean("auto_rotate_video_key", true)
     val rotateButtonEnabled = preferences.getBoolean("rotate_video_key", false)
     val previewBarEnabled = preferences.getBoolean("preview_seekbar_key", true)
     val softwareDecoding = preferences.getInt("software_decoding_key2", -1)
+    private val previousDecoding = softwareDecoding.get()
+    val videoSoftwareDecoding = preferences.getEnum("software_decoding_video_key", when (previousDecoding) {
+        0 -> SoftwareDecoding.HardwareThenSoftware
+        2 -> SoftwareDecoding.SoftwareThenHardware
+        1, 3, 4 -> SoftwareDecoding.Hardware
+        else -> SoftwareDecoding.Automatic
+    })
+    val audioSoftwareDecoding = preferences.getEnum("software_decoding_audio_key", when (previousDecoding) {
+        0, 4 -> SoftwareDecoding.HardwareThenSoftware
+        2, 3 -> SoftwareDecoding.SoftwareThenHardware
+        1 -> SoftwareDecoding.Hardware
+        else -> SoftwareDecoding.Automatic
+    })
     val extraBrightnessEnabled = preferences.getBoolean("extra_brightness_key", false)
     val swipeHorizontalEnabled = preferences.getBoolean("swipe_enabled_key", true)
     val swipeVerticalEnabled = preferences.getBoolean("swipe_vertical_enabled_key", true)

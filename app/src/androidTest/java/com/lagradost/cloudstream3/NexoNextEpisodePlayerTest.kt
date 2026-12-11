@@ -119,6 +119,49 @@ class NexoNextEpisodePlayerTest {
         }
     }
 
+    @Test fun openingCanBeSkippedOrCancelledWithoutChangingEpisode() = fixture(false) { session, _, _ ->
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val settings = AppSettings(context).player
+        val enabled = settings.autoSkipEnabled.get()
+        val seconds = settings.autoSkipCountdown.get()
+        try {
+            settings.autoSkipEnabled.set(true)
+            settings.autoSkipCountdown.set(2)
+            val opening = VideoSkipStamp(SkipStamp(SkipType.Opening, 5_000, 26_000), false, "fixture")
+            session.scenario.onActivity { session.model.modifyState { set(listOf(opening)) } }
+            session.await("The opening was not skipped on episode one", 12_000) { _, player ->
+                player?.currentMediaItem?.localConfiguration?.uri?.path == "/ep1" && player.currentPosition >= 26_000
+            }
+            session.scenario.onActivity { session.fragment.playerView?.player?.seekTo(2_000) }
+            session.await("The opening shortcut did not return after seeking back") { activity, player ->
+                player?.currentPosition in 5_000L..8_000L &&
+                    activity.findViewById<View>(R.id.skip_chapter_button).isShown
+            }
+            if (session.layout == 1) {
+                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP)
+            } else {
+                session.scenario.onActivity { session.fragment.onSingleTap() }
+            }
+            session.await("The cancelled countdown skipped the opening") { _, player ->
+                player?.currentPosition in 10_000L..20_000L
+            }
+        } finally {
+            settings.autoSkipEnabled.set(enabled)
+            settings.autoSkipCountdown.set(seconds)
+        }
+    }
+
+    @Test fun previousEpisodeReturnsFromTwoToOne() = fixture(false) { session, _, _ ->
+        session.scenario.onActivity { session.fragment.nextEpisode() }
+        session.await("Episode two did not start") { _, player ->
+            player?.isPlaying == true && player.currentMediaItem?.localConfiguration?.uri?.path == "/ep2"
+        }
+        session.scenario.onActivity { session.fragment.prevEpisode() }
+        session.await("Previous opened the wrong episode") { _, player ->
+            player?.isPlaying == true && player.currentMediaItem?.localConfiguration?.uri?.path == "/ep1"
+        }
+    }
+
     @Test fun precachesBeforeCreditsAndCountdownReusesTheNextLinks() = fixture(true) { session, provider, parentId ->
         val reachedNaturalEnd = AtomicBoolean()
         session.seekWithCredits(reachedNaturalEnd)

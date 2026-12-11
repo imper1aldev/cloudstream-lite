@@ -10,6 +10,8 @@ La preparación y verificación de la clave no ejecutaron Actions ni publicaron 
 
 ## Procedimiento de publicación
 
+Preparar `docs/releases/<version_name>.md` con las novedades comprobadas en español antes de fusionar a `master`. El workflow publica ese archivo como cuerpo de la release y añade el marcador Android. Los clientes anteriores a 0.6.0 pueden mostrar el marcador al final de las notas.
+
 ### Primera publicación desde GitHub
 
 1. Crear el pull request de `dev` hacia `master` y revisar sus cambios. En la descripción indicar la asistencia de IA y la validación realizada, conforme a `AI-POLICY.md`.

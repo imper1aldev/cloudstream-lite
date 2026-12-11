@@ -78,7 +78,8 @@ class LiteReloadLinksMenuTest {
         private val scenario: ActivityScenario<MainActivity>,
         private val tv: Boolean,
     ) {
-        private val context = env.context
+        private lateinit var context: MainActivity
+        init { scenario.onActivity { context = it } }
         private val loadingLabel = context.getString(R.string.loading)
 
         fun await(message: String, condition: () -> Boolean) {

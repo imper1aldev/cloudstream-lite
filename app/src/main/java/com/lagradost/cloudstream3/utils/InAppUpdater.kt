@@ -1,5 +1,7 @@
 package com.lagradost.cloudstream3.utils
 
+import com.lagradost.cloudstream3.ui.lite.visibleNexoReleaseNotes
+
 import android.app.Activity
 import android.content.pm.PackageManager.NameNotFoundException
 import android.widget.Toast
@@ -112,7 +114,7 @@ object InAppUpdater {
                 )
 
                 val logRegex = Regex("\\[(.*?)]\\((.*?)\\)")
-                val sanitizedChangelog = update.changelog?.replace(logRegex) { matchResult ->
+                val sanitizedChangelog = update.changelog?.let(::visibleNexoReleaseNotes)?.replace(logRegex) { matchResult ->
                     matchResult.groupValues[1]
                 } // Sanitized because it looks cluttered
 

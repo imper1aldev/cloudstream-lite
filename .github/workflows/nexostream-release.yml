@@ -46,6 +46,17 @@ jobs:
           NEXO_KEY_PASSWORD: ${{ secrets.NEXO_KEY_PASSWORD }}
           NEXO_STORE_PASSWORD: ${{ secrets.NEXO_STORE_PASSWORD }}
         run: bash .github/scripts/prepare-nexo-signing.sh
+      - name: Prepare reviewed release notes
+        shell: bash
+        run: |
+          source_notes="docs/releases/${NEXO_VERSION_NAME}.md"
+          grep -q '[^[:space:]]' "$source_notes" || { echo "Missing release notes: $source_notes" >&2; exit 1; }
+          if grep -q 'nexostream-version-code' "$source_notes"; then
+            echo 'The workflow supplies the Android version marker' >&2
+            exit 1
+          fi
+          cat "$source_notes" > "$RUNNER_TEMP/nexo-notes.md"
+          printf '\n<!-- nexostream-version-code: %s -->\n' "$NEXO_VERSION_CODE" >> "$RUNNER_TEMP/nexo-notes.md"
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -102,7 +113,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="NexoStream ${NEXO_VERSION_NAME}. Android version code: ${NEXO_VERSION_CODE}. <!-- nexostream-version-code: ${NEXO_VERSION_CODE} -->"
+          notes="$RUNNER_TEMP/nexo-notes.md"
           if [[ "$NEXO_CHANNEL" == prerelease ]]; then
             tag=pre-release
             prerelease=true
@@ -120,9 +131,9 @@ jobs:
             # Hide a rolling release until the tag and every asset agree.
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=true
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" -f "sha=$GITHUB_SHA" -F force=true
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NexoStream ${NEXO_VERSION_NAME}" --notes "$notes" --draft=true --prerelease="$prerelease"
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NexoStream ${NEXO_VERSION_NAME}" --notes-file "$notes" --draft=true --prerelease="$prerelease"
           else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NexoStream ${NEXO_VERSION_NAME}" --notes "$notes" --draft --prerelease="$prerelease"
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NexoStream ${NEXO_VERSION_NAME}" --notes-file "$notes" --draft --prerelease="$prerelease"
           fi
           gh release upload "$tag" dist/*.apk dist/*.sha256 --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease="$prerelease" --latest="$latest"
